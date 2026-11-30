@@ -69,6 +69,9 @@ class GeneralParser:
         self,
         conversation,
         max_length,
+        *,
+        enable_thinking=None,
+        loss_last_turn_only=False,
     ):
         messages = []
         if conversation[0]["role"] == "system":
@@ -78,7 +81,8 @@ class GeneralParser:
             )
             messages.append({"role": "system", "content": conversation[0]["content"]})
             conversation = conversation[1:]
-        elif self.system_prompt:
+        # Explicit generation modes use the tokenizer's native system prompt.
+        elif self.system_prompt and enable_thinking is None:
             messages.append({"role": "system", "content": self.system_prompt})
 
         for idx, sentence in enumerate(conversation):
@@ -98,6 +102,7 @@ class GeneralParser:
             self.tokenizer,
             render_messages,
             add_generation_prompt=False,
+            enable_thinking=enable_thinking,
         )
 
         encoding = self.tokenizer(
@@ -112,6 +117,8 @@ class GeneralParser:
         loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
         matches = list(re.finditer(self.assistant_pattern, conversation_text, re.DOTALL))
+        if loss_last_turn_only:
+            matches = matches[-1:]
         for match in matches:
             content_start_char = match.start(1)
             if self.assistant_loss_prefix and conversation_text.startswith(
@@ -215,4 +222,6 @@ def preprocess_record(
     return parser.parse(
         record["conversations"],
         max_length=max_length,
+        enable_thinking=record.get("enable_thinking"),
+        loss_last_turn_only=record.get("loss_last_turn_only", False),
     )
