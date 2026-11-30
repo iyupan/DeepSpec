@@ -39,6 +39,32 @@ bash scripts/train/train.sh
 Hardware: the default configs and scripts assume a single node with 8 GPUs. For fewer GPUs, reduce `CUDA_VISIBLE_DEVICES`.
 
 
+### DSpark with Qwen3.8-27B
+
+The [Qwen3.8-27B configuration](./config/dspark/dspark_qwen3_8_27b.py) trains a
+five-layer DSpark draft against the checkpoint's 64-layer text decoder. The
+target verifies proposals using its ordinary LM head. Its native MTP weights
+are unused. For partially accepted proposals, evaluation restores the linear
+attention states and replays the accepted prefix.
+
+From the repository root, set `TARGET` to the checkpoint directory or Hub ID,
+`TRAIN_JSONL` to the input JSONL and `TARGET_CACHE` to a new cache directory.
+At the configured 128K window, five BF16 target layers plus the final hidden
+state require 61,446 bytes per retained token including IDs and masks.
+
+```bash
+source .venv/bin/activate
+cfg=config/dspark/dspark_qwen3_8_27b.py
+python -m scripts.data.prepare_target_cache --config "$cfg" \
+    --opts "model.target_model_name_or_path=$TARGET" \
+    --train-data-path "$TRAIN_JSONL" --output-dir "$TARGET_CACHE" --local-batch-size 1
+config_path="$cfg" target_cache_dir="$TARGET_CACHE" bash scripts/train/train.sh \
+    --opts "model.target_model_name_or_path=$TARGET"
+```
+
+To evaluate, give `eval.py` the same target and the saved DSpark checkpoint.
+Add `--enable-thinking` to evaluate prompts using the thinking template.
+
 ## Evaluation
 
 ```bash

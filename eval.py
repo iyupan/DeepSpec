@@ -33,6 +33,7 @@ def parse_args():
     parser.add_argument("--draft_name_or_path",type=str,required=True)
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--enable-thinking", action="store_true", help="Render evaluation prompts in thinking mode.")
     parser.add_argument(
         "--confidence-threshold",
         type=float,

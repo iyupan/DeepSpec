@@ -6,7 +6,7 @@ import os
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader, Subset
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer
 
 from deepspec.data import ConversationCollator
 from deepspec.data.target_cache_dataset import (
@@ -251,11 +251,21 @@ def main(local_rank: int):
     tokenizer = AutoTokenizer.from_pretrained(
         config.model.target_model_name_or_path,
     )
-    target_model = AutoModel.from_pretrained(
-        config.model.target_model_name_or_path,
+    target_path = config.model.target_model_name_or_path
+    target_config = AutoConfig.from_pretrained(target_path)
+    # The text-only causal LM loader maps the composite checkpoint's language
+    # weights and excludes the visual encoder and the built-in MTP predictor.
+    text_only = target_config.model_type in ("qwen3_5", "qwen3_5_text")
+    model_cls = AutoModelForCausalLM if text_only else AutoModel
+    target_model = model_cls.from_pretrained(
+        target_path,
+        config=target_config,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
-    ).to(device=device).eval()
+    )
+    if text_only:
+        target_model = target_model.base_model
+    target_model = target_model.to(device=device).eval()
     target_hidden_size = _get_target_hidden_size(target_model)
     train_collator = ConversationCollator(
         tokenizer=tokenizer,

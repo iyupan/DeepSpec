@@ -11,6 +11,7 @@ from typing import Any, Callable
 import torch
 import torch.distributed as dist
 from transformers import DynamicCache
+from transformers.cache_utils import LinearAttentionLayer
 
 from deepspec.data.parser import encode_chat_messages
 from deepspec.utils.sampling import (
@@ -304,6 +305,31 @@ def verify_draft_tokens(
     )
 
 
+class QwenHybridVerifyCache(DynamicCache):
+    """Restore Gated DeltaNet state when a verified suffix is rejected."""
+
+    def snapshot(self):
+        # Prefill initializes both tensors. Full-attention KV can be cropped
+        # in place and does not need to be copied, even for a long prompt.
+        return [
+            (layer, layer.conv_states.clone(), layer.recurrent_states.clone())
+            for layer in self.layers
+            if isinstance(layer, LinearAttentionLayer)
+        ]
+
+    def replay_accepted(self, target_model, snapshot, input_ids, position_ids, start):
+        self.crop(start)
+        for layer, conv, recurrent in snapshot:
+            layer.conv_states.copy_(conv)
+            layer.recurrent_states.copy_(recurrent)
+        target_model.base_model(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            past_key_values=self,
+            use_cache=True,
+        )
+
+
 @torch.inference_mode()
 def generate_decoding_sample(
     *,
@@ -340,7 +366,11 @@ def generate_decoding_sample(
         device=device,
     )
     position_ids = torch.arange(output_ids.shape[1], device=device).unsqueeze(0)
-    past_key_values_target = DynamicCache()
+    target_config = target_model.config.get_text_config()
+    hybrid = target_config.model_type == "qwen3_5_text"
+    past_key_values_target = (
+        QwenHybridVerifyCache(config=target_config) if hybrid else DynamicCache()
+    )
 
     output = target_model(
         input_ids=input_ids,
@@ -390,6 +420,9 @@ def generate_decoding_sample(
             start=start,
             stop_token_ids=stop_token_ids,
         )
+        snapshot = (
+            past_key_values_target.snapshot() if hybrid and proposal.draft_token_count else None
+        )
         verification = verify_draft_tokens(
             target_model=target_model,
             proposal=proposal,
@@ -415,14 +448,23 @@ def generate_decoding_sample(
         if verification.terminated_by_stop_token:
             acceptance_lengths.append(accepted_draft_tokens)
             start += accepted_draft_tokens
-            past_key_values_target.crop(start)
             break
 
         output_ids[:, start + accepted_draft_tokens + 1] = verification.next_token
         new_token_ids = output_ids[:, start + 1 : start + accepted_draft_tokens + 2]
         acceptance_lengths.append(accepted_draft_tokens + 1)
-        start += accepted_draft_tokens + 1
-        past_key_values_target.crop(start)
+        accepted_length = accepted_draft_tokens + 1
+        if hybrid and accepted_draft_tokens < proposal.draft_token_count:
+            past_key_values_target.replay_accepted(
+                target_model,
+                snapshot,
+                proposal.verify_input_ids[:, :accepted_length],
+                position_ids[:, start : start + accepted_length],
+                start,
+            )
+        start += accepted_length
+        if not hybrid:
+            past_key_values_target.crop(start)
         update(context, verification)
 
         if has_stop_token(new_token_ids, stop_token_ids):
@@ -535,8 +577,7 @@ class BaseEvaluator:
                 self.tokenizer,
                 messages,
                 add_generation_prompt=True,
-                enable_thinking=False,
-                # enable_thinking=True,
+                enable_thinking=getattr(self.args, "enable_thinking", False),
             ).to(self.device)
             responses.append(
                 self.generate_one_sample(
