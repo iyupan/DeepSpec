@@ -23,7 +23,10 @@
 #   config/eagle3/eagle3_qwen3_8b.py
 #   config/eagle3/eagle3_qwen3_14b.py
 
-target_cache_dir=${target_cache_dir:-${HOME}/.cache/deepspec/qwen3_4b_target_cache}
+input_opts=()
+if [[ -n "${target_cache_dir:-}" ]]; then
+    input_opts+=(--opts "data.target_cache_path=${target_cache_dir}")
+fi
 
 # --opts overrides any config field by dotted key path: --opts "<key.path>=<value>".
 # Values are parsed as Python scalars (int/float/bool/str). Repeat the flag to set
@@ -38,4 +41,4 @@ target_cache_dir=${target_cache_dir:-${HOME}/.cache/deepspec/qwen3_4b_target_cac
 #   --opts "train.local_batch_size=4"
 CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-0,1,2,3,4,5,6,7} python train.py \
     --config "${config_path:-config/dspark/dspark_qwen3_4b.py}" \
-    --opts "data.target_cache_path=${target_cache_dir}" "$@"
+    "${input_opts[@]}" "$@"

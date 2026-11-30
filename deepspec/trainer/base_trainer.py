@@ -10,14 +10,17 @@ from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
 from torch.utils.data import DataLoader
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from deepspec.data import CacheDataset, validate_train_cache
+from deepspec.data import CacheDataset, ConversationCollator, validate_train_cache
 from deepspec.data.cuda_prefetcher import CUDAPrefetcher
+from deepspec.data.jsonl_dataset import JsonLineDataset
+from deepspec.modeling.target_hidden import limit_qwen_target_working_memory, run_target_forward_with_hooks
 from deepspec.utils import (
     BF16Optimizer,
     StatelessResumableDistributedSampler,
     ensure_dir,
     init_dist,
     is_global_main_process,
+    main_process_first,
     print_on_global_main,
     print_on_local_main,
 )
@@ -172,6 +175,11 @@ class BaseTrainer:
             tensorboard_dir=self.args.logging.tensorboard_dir,
         )
 
+        self.target_cache_path = self.args.data.get("target_cache_path")
+        self.train_data_path = (
+            None if self.target_cache_path else self.args.data.get("train_data_path")
+        )
+        self.target_backbone = None
         self.draft_model, self.tokenizer = self.build_models()
         if self.resume_checkpoint_dir is not None:
             self.draft_model = load_resume_draft_model(
@@ -187,12 +195,7 @@ class BaseTrainer:
             self.model = torch.compile(self.model, dynamic=True)
         self.model = self._wrap_with_fsdp(self.model)
 
-        self.train_dataset = CacheDataset(cache_dir=self.args.data.target_cache_path)
-        validate_train_cache(
-            train_dataset=self.train_dataset,
-            draft_model=self.draft_model,
-            target_model_name_or_path=self.args.model.target_model_name_or_path,
-        )
+        self.train_dataset, self.collate_fn = self._build_train_data()
 
         (
             self.gradient_accumulation_steps,
@@ -264,11 +267,12 @@ class BaseTrainer:
         )
         draft_model = draft_model.to(device=self.device, dtype=self.precision_dtype)
 
-        # Training only uses the target checkpoint to initialize frozen draft
-        # embeddings and lm_head weights.
+        # Load the target once per rank, sharing this initialization for both input modes.
+        online = bool(self.train_data_path)
         target_model = AutoModelForCausalLM.from_pretrained(
             model_args.target_model_name_or_path,
-            dtype=self.precision_dtype,
+            dtype=torch.bfloat16 if online else self.precision_dtype,
+            **({"attn_implementation": "sdpa"} if online else {}),
         ).to(device="cpu").eval()
         target_embed_tokens = target_model.get_input_embeddings()
         target_lm_head = target_model.get_output_embeddings()
@@ -278,6 +282,9 @@ class BaseTrainer:
             lm_head=target_lm_head,
             freeze=True,
         )
+        if online:
+            self.target_backbone = target_model.base_model.requires_grad_(False).to(self.device)
+            limit_qwen_target_working_memory(self.target_backbone)
         del target_model
         return draft_model, tokenizer
 
@@ -292,6 +299,50 @@ class BaseTrainer:
         )
         return FSDP(model, **fsdp_kwargs)
 
+    def _build_train_data(self):
+        if self.target_backbone is not None:
+            paths = self.train_data_path
+            if isinstance(paths, str):
+                paths = [paths]
+            with main_process_first():
+                dataset = JsonLineDataset(data_paths=paths)
+            collator = ConversationCollator(
+                tokenizer=self.tokenizer,
+                chat_template=self.args.data.chat_template,
+                max_length=self.args.data.max_length,
+                min_loss_tokens=int(self.args.data.get("min_loss_tokens", 14)),
+                keep_batch_size=True,
+            )
+            print_on_global_main(f"Online target hidden states from JSONL: {paths}")
+            return dataset, collator
+
+        cache_dir = self.target_cache_path or os.path.expanduser(
+            "~/.cache/deepspec/qwen3_4b_target_cache"
+        )
+        print_on_global_main(f"Training with target cache: {cache_dir}")
+        dataset = CacheDataset(cache_dir=cache_dir)
+        validate_train_cache(
+            train_dataset=dataset,
+            draft_model=self.draft_model,
+            target_model_name_or_path=self.args.model.target_model_name_or_path,
+        )
+        return dataset, self.data_collator_cls()
+
+    def _prepare_training_batch(self, batch):
+        if self.target_backbone is None:
+            return batch
+        target = run_target_forward_with_hooks(
+            target_model=self.target_backbone,
+            input_ids=batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            target_layer_ids=self.draft_model.target_layer_ids,
+        )
+        return dict(
+            batch,
+            target_hidden_states=target.target_hidden_states.to(self.precision_dtype),
+            target_last_hidden_states=target.target_last_hidden_states.to(self.precision_dtype),
+        )
+
     def _build_train_dataloader(self, start_offset_samples=0, num_samples=None):
         sampler = StatelessResumableDistributedSampler(
             dataset=self.train_dataset,
@@ -301,16 +352,17 @@ class BaseTrainer:
             start_global_offset_samples=start_offset_samples,
             num_samples=num_samples,
         )
+        num_workers = int(self.args.data.num_workers)
         return DataLoader(
             self.train_dataset,
             batch_size=int(self.args.train.local_batch_size),
             sampler=sampler,
-            collate_fn=self.data_collator_cls(),
-            num_workers=int(self.args.data.num_workers),
+            collate_fn=self.collate_fn,
+            num_workers=num_workers,
             pin_memory=True,
             drop_last=True,
-            persistent_workers=True,
-            prefetch_factor=4,
+            persistent_workers=num_workers > 0,
+            prefetch_factor=4 if num_workers > 0 else None,
         )
 
     def run_batch(self, batch):
@@ -376,7 +428,8 @@ class BaseTrainer:
                 )
                 sync_context = nullcontext() if should_sync else self.model.no_sync()
                 with sync_context:
-                    loss = self.run_batch(batch) / self.gradient_accumulation_steps
+                    loss = self.run_batch(self._prepare_training_batch(batch))
+                    loss = loss / self.gradient_accumulation_steps
                     loss.backward()
                 self.next_micro_step += 1
 

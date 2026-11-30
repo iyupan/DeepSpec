@@ -828,7 +828,9 @@ class ConversationCollator:
         chat_template,
         max_length,
         min_loss_tokens: int,
+        keep_batch_size: bool = False,
     ):
+        self.keep_batch_size = keep_batch_size
         self.tokenizer = tokenizer
         self.chat_template = chat_template
         self.max_length = int(max_length)
@@ -842,7 +844,10 @@ class ConversationCollator:
             max_length=self.max_length,
         )
         if int(processed["loss_mask"].sum().item()) < self.min_loss_tokens:
-            return None
+            if not self.keep_batch_size:
+                return None
+            # Keep distributed ranks and sampler offsets aligned after truncation.
+            processed["loss_mask"].zero_()
         return processed
 
     def __call__(self, features: List[Dict]):

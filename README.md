@@ -16,8 +16,8 @@ Data preparation additionally requires an inference engine to serve the target m
 
 Run the stages in order — each stage's output feeds the next:
 
-1. **Data Preparation** — download prompts, regenerate target answers, and build the target cache.
-2. **Training** — train a draft model against the cached target outputs.
+1. **Data Preparation** — download prompts and regenerate target answers. Cached training also requires building the target cache.
+2. **Training** — train a draft model against target outputs computed online or read from a prepared cache.
 3. **Evaluation** — measure speculative-decoding acceptance on benchmark tasks.
 
 ## Data Preparation
@@ -26,7 +26,7 @@ See [scripts/data/README.md](./scripts/data/README.md) for the step-by-step data
 
 1. download and split training data,
 2. regenerate answers,
-3. prepare the target cache (storage warning: this can be very large — roughly 38 TB for the default `Qwen/Qwen3-4B` setting).
+3. for offline training, prepare the target cache (storage warning: this can be very large — roughly 38 TB for the default `Qwen/Qwen3-4B` setting).
 
 ## Training
 
@@ -47,20 +47,29 @@ target verifies proposals using its ordinary LM head. Its native MTP weights
 are unused. For partially accepted proposals, evaluation restores the linear
 attention states and replays the accepted prefix.
 
-From the repository root, set `TARGET` to the checkpoint directory or Hub ID,
-`TRAIN_JSONL` to the input JSONL and `TARGET_CACHE` to a new cache directory.
-At the configured 128K window, five BF16 target layers plus the final hidden
-state require 61,446 bytes per retained token including IDs and masks.
+Training reads `processed_data/train.jsonl` by default. Each rank keeps a frozen
+BF16 target text decoder on its GPU. For each microbatch it computes the five
+selected layer outputs and the final hidden state under `no_grad`, then trains
+DSpark on those tensors. The JSONL reader saves a small line-offset index.
+Hidden states stay in device memory and are recomputed on later epochs.
+Checkpoints contain the draft and optimizer state. On Qwen3.8 the PyTorch
+fallback for linear attention processes up to 8192 tokens at a time and carries
+its recurrent state across segments. Full-attention layers see the entire context.
 
 ```bash
 source .venv/bin/activate
-cfg=config/dspark/dspark_qwen3_8_27b.py
-python -m scripts.data.prepare_target_cache --config "$cfg" \
-    --opts "model.target_model_name_or_path=$TARGET" \
-    --train-data-path "$TRAIN_JSONL" --output-dir "$TARGET_CACHE" --local-batch-size 1
-config_path="$cfg" target_cache_dir="$TARGET_CACHE" bash scripts/train/train.sh \
-    --opts "model.target_model_name_or_path=$TARGET"
+config_path=config/dspark/dspark_qwen3_8_27b.py bash scripts/train/train.sh \
+    --opts "model.target_model_name_or_path=/extra_panyu/hf/model/Qwen/Qwen3.8-27B" \
+    --opts "data.train_data_path=processed_data/train.jsonl"
 ```
+
+The online recipe uses a 131072-token window, up to 128 anchors per sample,
+and one sample per GPU per microbatch. A sample below
+`data.min_loss_tokens` (default 14) after truncation contributes zero loss and keeps its sampler
+slot on every rank. Use the same JSONL and preprocessing settings when resuming.
+Online runs use the experiment name `dspark_block7_qwen3_8_27b_online`.
+To train from an existing offline cache, set `target_cache_dir` explicitly.
+To resume a cached run, also supply its original `exp_name`.
 
 To evaluate, give `eval.py` the same target and the saved DSpark checkpoint.
 Add `--enable-thinking` to evaluate prompts using the thinking template.

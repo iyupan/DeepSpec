@@ -5,7 +5,7 @@ from deepspec.utils.constant import BASE_CKPT_DIR, BASE_TB_DIR
 
 
 project_name = "deepspec"
-exp_name = "dspark_block7_qwen3_8_27b"
+exp_name = "dspark_block7_qwen3_8_27b_online"
 seed = 42
 
 model = dict(
@@ -14,7 +14,7 @@ model = dict(
     num_draft_layers=5,
     target_layer_ids=[1, 16, 31, 46, 61],
     mask_token_id=248063,  # <|fim_pad|>
-    num_anchors=512,
+    num_anchors=128,  # Per sequence, with the frozen 27B target resident on each GPU.
 
     # markov head
     markov_rank=256,
@@ -51,6 +51,8 @@ logging = dict(
 )
 
 data = dict(
+    train_data_path="processed_data/train.jsonl",
+    min_loss_tokens=14,
     target_cache_path=None,
     chat_template="qwen",
     max_length=131072,

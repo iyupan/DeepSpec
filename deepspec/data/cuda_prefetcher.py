@@ -27,6 +27,7 @@ class CUDAPrefetcher:
     def __iter__(self):
         self._iter = iter(self.dataloader)
         self._done = False
+        self._error = None
         self._gpu_batch = None
         self._thread = None
         # First batch: fetch synchronously so __next__ has something to return.
@@ -37,11 +38,13 @@ class CUDAPrefetcher:
         """Pop the next CPU batch from the DataLoader and queue H2D on the side stream."""
         try:
             cpu_batch = next(self._iter)
+            with torch.cuda.stream(self.stream):
+                self._gpu_batch = move_batch_to_device(cpu_batch, self.device)
         except StopIteration:
             self._done = True
-            return
-        with torch.cuda.stream(self.stream):
-            self._gpu_batch = move_batch_to_device(cpu_batch, self.device)
+        except Exception as error:
+            # Surface dataset/transfer failures instead of reusing the previous batch.
+            self._error = error
 
     def __next__(self):
         # Join the background thread kicked off in the previous __next__.
@@ -49,6 +52,8 @@ class CUDAPrefetcher:
             self._thread.join()
             self._thread = None
 
+        if self._error is not None:
+            raise self._error
         if self._done:
             raise StopIteration
 

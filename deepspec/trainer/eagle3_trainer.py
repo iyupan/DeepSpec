@@ -1,5 +1,3 @@
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-
 from deepspec.data import CacheCollator
 from deepspec.modeling.eagle3.gemma4 import Gemma4Eagle3Model
 from deepspec.modeling.eagle3.gemma4.config import (
@@ -15,41 +13,6 @@ from deepspec.trainer.base_trainer import BaseTrainer
 
 class Qwen3Eagle3Trainer(BaseTrainer):
     data_collator_cls = CacheCollator
-
-    def build_models(self):
-        model_args = self.args.model
-
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_args.target_model_name_or_path,
-        )
-        target_config = AutoConfig.from_pretrained(
-            model_args.target_model_name_or_path,
-        )
-
-        draft_model = self._build_draft_model(
-            target_config=target_config,
-            model_args=model_args,
-        )
-        draft_model = draft_model.to(device=self.device, dtype=self.precision_dtype)
-
-        target_model = AutoModelForCausalLM.from_pretrained(
-            model_args.target_model_name_or_path,
-            dtype=self.precision_dtype,
-        ).to(device="cpu").eval()
-        target_embed_tokens = target_model.get_input_embeddings()
-        target_lm_head = target_model.get_output_embeddings()
-        assert (target_lm_head is not None) and (target_embed_tokens is not None)
-
-        # The draft head and norm stay frozen / target-independent to match
-        # the DSpark setup: head is not trained and norm is not inherited.
-        draft_model.initialize_embeddings_and_head(
-            embed_tokens=target_embed_tokens,
-            lm_head=target_lm_head,
-            freeze=True,
-        )
-
-        del target_model
-        return draft_model, tokenizer
 
     def _build_draft_model(self, *, target_config, model_args):
         draft_config = build_qwen3_eagle3_config(
