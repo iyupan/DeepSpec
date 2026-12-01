@@ -37,7 +37,7 @@ export CUDA_VISIBLE_DEVICES
 : "${CUDA_VISIBLE_DEVICES:?This training job needs at least one visible GPU}"
 
 exec .venv/bin/python train.py \
-    --config config/dspark/dspark_qwen3_8_27b_4k.py \
+    --config "${config_path:-config/dspark/dspark_qwen3_8_27b_4k.py}" \
     --opts "model.target_model_name_or_path=/extra_panyu/hf/model/Qwen/Qwen3.8-27B" \
     --opts "project_name=/extra_panyu/exp/DeepSpec" \
     "$@"

@@ -79,6 +79,17 @@ attention and separate attention and FFN slot convolutions. On the GPU training 
 config_path=config/dmtp7/dmtp7_qwen3_8_27b.py bash scripts/train/train.sh
 ```
 
+The [DMTP7 4K recipe](./config/dmtp7/dmtp7_qwen3_8_27b_4k.py) reads
+`processed_data/4k/train.jsonl`, uses up to 512 anchors per sample, and trains for
+10 epochs with the DMTP7 slot losses. Full-model compilation is disabled by default.
+Run this command once per node.
+
+```bash
+config_path=config/dmtp7/dmtp7_qwen3_8_27b_4k.py ./scripts/train/launch_dspark_qwen3_8_27b_4k.sh
+```
+
+Its experiment directory is `/extra_panyu/exp/DeepSpec/dmtp7_qwen3_8_27b_online_4k_a512/`.
+
 Evaluate the saved draft with `eval.py --target_name_or_path ... --draft_name_or_path ...`.
 See the [migration and validation record](./dev_record/2026-12-01-dmtp7-qwen3_8-27b.md).
 
