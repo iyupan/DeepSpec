@@ -9,7 +9,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 if [[ -n "${config_path:-}" ]]; then
     set -- --config "$config_path" "$@"
 elif (( $# == 0 )); then
-    echo "Usage: $0 --config PATH [--opts KEY=VALUE ...]" >&2
+    echo "Set config_path or pass --config PATH [--opts KEY=VALUE ...]" >&2
     exit 2
 fi
 
@@ -43,4 +43,25 @@ fi
 export CUDA_VISIBLE_DEVICES
 : "${CUDA_VISIBLE_DEVICES:?This training job needs at least one visible GPU}"
 
-exec .venv/bin/python train.py "$@"
+# train.py parses --opts values as YAML. Quote string overrides so paths and
+# experiment names (including numeric names) are passed literally.
+env_opts=()
+add_string_opt() {
+    local key=$1 value=$2
+    if [[ -n "$value" ]]; then
+        value=${value//\'/\'\'}
+        env_opts+=(--opts "$key='$value'")
+    fi
+}
+add_string_opt model.target_model_name_or_path "${MODEL_PATH:-}"
+add_string_opt project_name "${OUTPUT_DIR:-}"
+add_string_opt exp_name "${EXP_NAME:-}"
+if [[ -n "${SAVE_STEPS:-}" ]]; then
+    env_opts+=(--opts "logging.checkpointing_steps=$SAVE_STEPS")
+fi
+if [[ -n "${MAX_TRAIN_STEPS:-}" ]]; then
+    env_opts+=(--opts "train.max_train_steps=$MAX_TRAIN_STEPS")
+fi
+
+# Explicit command-line overrides take precedence over the job environment.
+exec .venv/bin/python train.py "${env_opts[@]}" "$@"
