@@ -29,6 +29,7 @@ class TestDraftMetrics(unittest.TestCase):
     def check_slots(self, name):
         counts = torch.zeros(7)
         distances = torch.zeros(7)
+        ce_totals = torch.zeros(7)
         weights = [0.1] * 7
         slots = torch.arange(7)
         for length in (6, 2, 0):
@@ -40,6 +41,8 @@ class TestDraftMetrics(unittest.TestCase):
             teacher = torch.zeros_like(draft)
             count = mask.sum((0, 1)).float()
             distance = (prob - 0.5).abs() * count
+            ce_sum = -prob.log() * count  # Label 0 has probability prob.
+            ce_totals += ce_sum
             counts += count
             distances += distance
             if name == "dspark":
@@ -51,7 +54,7 @@ class TestDraftMetrics(unittest.TestCase):
                 compute_dspark_loss(outputs=outputs, loss_decay_gamma=4.0,
                                     ce_loss_alpha=0.1, l1_loss_alpha=0.9, confidence_head_alpha=0.)
             else:
-                sums = torch.stack((count, distance, count))
+                sums = torch.stack((ce_sum, distance, count))
                 if name == "dmtp7":
                     compute_dmtp7_loss((sums, count), weights, weights, confidence_weight=1.)
                 else:
@@ -59,6 +62,8 @@ class TestDraftMetrics(unittest.TestCase):
 
         logged = metrics.flush()
         for slot, count in enumerate(counts):
+            ce = float(ce_totals[slot] / count) if count else 0.
+            self.assertAlmostEqual(logged[f"train/ce@{slot + 1}"], ce, places=6)
             tv = float(distances[slot] / count) if count else 0.
             accept = 1. - tv if count else 0.
             self.assertAlmostEqual(logged[f"train/tv_loss@{slot}"], tv, places=6)

@@ -159,7 +159,10 @@ saved `train_config.py` to verify the original batch size and sharding mode.
 
 DSpark, DMTP7 and MTP7 log `train/accept_rate@0` through `@6` and
 `train/tv_loss@0` through `@6` for seven-position drafts. Slot 0 is the
-first prediction. TV is half the L1 distance between draft and teacher
+first prediction. All three also log mean cross-entropy per prediction as
+`train/ce@1` through `train/ce@7`, using valid token counts across microbatches
+and ranks before any position weighting. `ce@1` corresponds to `accept_rate@0`.
+TV is half the L1 distance between draft and teacher
 probabilities. The acceptance metric averages `1 - TV` at valid training
 positions. Both use token counts across microbatches and ranks, before any
 training loss weights. A slot with zero valid tokens in the logging window

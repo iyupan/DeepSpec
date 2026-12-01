@@ -47,8 +47,7 @@ def compute_mtp7_loss(outputs, ce_weights, tv_weights):
     weights = sums.new_tensor([ce_weights, tv_weights])
     loss = (sums[:2] * weights / counts.clamp_min(1)).sum() * world
     for slot, count in enumerate(local_counts):
-        # Shared draft tags use zero-based slots. Keep the original one-based
-        # MTP tags so existing runs can be resumed on the same curves.
+        # Acceptance and TV loss use zero-based slots. CE follows prediction steps 1..N.
         step = slot + 1
         distance = sums[1, slot].detach()
         add_metric(f"tv_loss@{slot}", distance, den=count)

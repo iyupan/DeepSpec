@@ -108,6 +108,7 @@ def _collect_local_terms(
 
     with torch.no_grad():
         pos_total_counts = eval_mask.to(torch.float32).sum(dim=(0, 1))
+        pos_ce_sums = (loss_per_token.reshape_as(eval_mask) * eval_mask).sum(dim=(0, 1), dtype=torch.float32)
         valid_pred_tokens = eval_mask.any(dim=-1)
         valid_blocks = block_keep_mask & valid_pred_tokens
         valid_block_weights = valid_blocks.to(torch.float32)
@@ -165,6 +166,7 @@ def _collect_local_terms(
     }
 
     for pos_idx in range(block_size):
+        add_metric(f"ce@{pos_idx + 1}", pos_ce_sums[pos_idx], den=pos_total_counts[pos_idx])
         if pos_tv_sums is not None:
             add_metric(f"tv_loss@{pos_idx}", pos_tv_sums[pos_idx], den=pos_total_counts[pos_idx])
         add_metric(
