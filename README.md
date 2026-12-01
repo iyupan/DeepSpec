@@ -59,8 +59,7 @@ its recurrent state across segments. Full-attention layers see the entire contex
 ```bash
 source .venv/bin/activate
 config_path=config/dspark/dspark_qwen3_8_27b.py bash scripts/train/train.sh \
-    --opts "model.target_model_name_or_path=/extra_panyu/hf/model/Qwen/Qwen3.8-27B" \
-    --opts "data.train_data_path=processed_data/train.jsonl"
+    --opts "model.target_model_name_or_path=/extra_panyu/hf/model/Qwen/Qwen3.8-27B"
 ```
 
 The online recipe uses a 131072-token window, up to 128 anchors per sample,
@@ -70,6 +69,32 @@ slot on every rank. Use the same JSONL and preprocessing settings when resuming.
 Online runs use the experiment name `dspark_block7_qwen3_8_27b_online`.
 To train from an existing offline cache, set `target_cache_dir` explicitly.
 To resume a cached run, also supply its original `exp_name`.
+
+The [4K recipe](./config/dspark/dspark_qwen3_8_27b_4k.py) uses the Qwen3-14B
+training settings, including up to 512 anchors per sample and 10 epochs. It trains
+on `processed_data/4k/train.jsonl` in the `dspark_block7_qwen3_8_27b_online_4k_a512`
+experiment directory. To recreate
+the subset from the mixed JSONL, select complete conversations by their stored
+Qwen tokenizer length:
+
+```bash
+python scripts/data/filter_perfectblend_by_length.py --source processed_data/train.jsonl \
+    --output processed_data/4k --max-tokens 4096
+```
+
+Launch the 4K job from the repository root:
+
+```bash
+./scripts/train/launch_dspark_qwen3_8_27b_4k.sh
+```
+
+The launcher uses the repository's `.venv` and writes checkpoints and TensorBoard
+events under `/extra_panyu/exp/DeepSpec/dspark_block7_qwen3_8_27b_online_4k_a512/`.
+For multi-node training, run it once on each node. Set `HOST_NUM` to the number
+of nodes, `NODE_RANK` to each node's zero-based index, and `MASTER_ADDR` to
+node 0's reachable address. All nodes use the same `MASTER_PORT` (default 6000)
+and number of visible GPUs. The launcher respects `CUDA_VISIBLE_DEVICES`; when
+unset it selects `HOST_GPU_NUM` devices (default 8).
 
 To evaluate, give `eval.py` the same target and the saved DSpark checkpoint.
 Add `--enable-thinking` to evaluate prompts using the thinking template.

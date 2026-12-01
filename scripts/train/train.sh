@@ -17,6 +17,7 @@
 #   config/dspark/dspark_qwen3_8b.py
 #   config/dspark/dspark_qwen3_14b.py
 #   config/dspark/dspark_qwen3_8_27b.py
+#   config/dspark/dspark_qwen3_8_27b_4k.py
 ## eagle3
 #   config/eagle3/eagle3_gemma4_12b.py
 #   config/eagle3/eagle3_qwen3_4b.py
