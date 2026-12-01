@@ -1,7 +1,7 @@
 import os
 
 from deepspec.trainer import Qwen3DSparkTrainer
-from deepspec.utils.constant import BASE_CKPT_DIR, BASE_TB_DIR
+from deepspec.utils.constant import BASE_CKPT_DIR, BASE_TB_DIR, PERFECTBLEND_TRAIN_JSONL, QWEN_3_8_27B
 
 
 project_name = "deepspec"
@@ -9,7 +9,7 @@ exp_name = "dspark_block7_qwen3_8_27b_online"
 seed = 42
 
 model = dict(
-    target_model_name_or_path="Qwen/Qwen3.8-27B",
+    target_model_name_or_path=QWEN_3_8_27B,
     block_size=7,
     num_draft_layers=5,
     target_layer_ids=[1, 16, 31, 46, 61],
@@ -51,7 +51,7 @@ logging = dict(
 )
 
 data = dict(
-    train_data_path="processed_data/train.jsonl",
+    train_data_path=PERFECTBLEND_TRAIN_JSONL,
     min_loss_tokens=14,
     target_cache_path=None,
     chat_template="qwen",

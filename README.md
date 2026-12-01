@@ -85,7 +85,9 @@ The [DMTP7 4K recipe](./config/dmtp7/dmtp7_qwen3_8_27b_4k.py) reads
 Run this command once per node.
 
 ```bash
-config_path=config/dmtp7/dmtp7_qwen3_8_27b_4k.py ./scripts/train/launch_dspark_qwen3_8_27b_4k.sh
+./scripts/train/launch_parallel.sh --config config/dmtp7/dmtp7_qwen3_8_27b_4k.py \
+    --opts model.target_model_name_or_path=/extra_panyu/hf/model/Qwen/Qwen3.8-27B \
+    --opts project_name=/extra_panyu/exp/DeepSpec
 ```
 
 Its experiment directory is `/extra_panyu/exp/DeepSpec/dmtp7_qwen3_8_27b_online_4k_a512/`.
@@ -108,11 +110,14 @@ python scripts/data/filter_perfectblend_by_length.py --source processed_data/tra
 Launch the 4K job from the repository root:
 
 ```bash
-./scripts/train/launch_dspark_qwen3_8_27b_4k.sh
+./scripts/train/launch_parallel.sh --config config/dspark/dspark_qwen3_8_27b_4k.py \
+    --opts model.target_model_name_or_path=/extra_panyu/hf/model/Qwen/Qwen3.8-27B \
+    --opts project_name=/extra_panyu/exp/DeepSpec
 ```
 
-The launcher uses the repository's `.venv` and writes checkpoints and TensorBoard
-events under `/extra_panyu/exp/DeepSpec/dspark_block7_qwen3_8_27b_online_4k_a512/`.
+The launcher uses the repository's `.venv`. Select a recipe with `--config`
+or `config_path`; model and output paths come from the recipe and its `--opts`
+overrides. The command above writes checkpoints and TensorBoard events under `/extra_panyu/exp/DeepSpec/dspark_block7_qwen3_8_27b_online_4k_a512/`.
 For multi-node training, run it once on each node. Set `HOST_NUM` to the number
 of nodes, `NODE_RANK` to each node's zero-based index, and `MASTER_ADDR` to
 node 0's reachable address. All nodes use the same `MASTER_PORT` (default 6000)

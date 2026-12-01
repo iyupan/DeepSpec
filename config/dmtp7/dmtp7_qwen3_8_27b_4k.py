@@ -1,14 +1,76 @@
 """Online DMTP7 on complete 4K conversations with the Qwen3.8-27B target."""
 
-import config.dmtp7.dmtp7_qwen3_8_27b as dmtp
-import config.dspark.dspark_qwen3_8_27b_4k as recipe_4k
+import os
 
-project_name = dmtp.project_name
+from deepspec.trainer.dmtp7_trainer import Qwen3DMTP7Trainer
+from deepspec.utils.constant import BASE_CKPT_DIR, BASE_TB_DIR, PERFECTBLEND_4K_TRAIN_JSONL, QWEN_3_8_27B
+
+
+project_name = "deepspec"
 exp_name = "dmtp7_qwen3_8_27b_online_4k_a512"
-seed = dmtp.seed
-model = dict(dmtp.model, num_anchors=recipe_4k.model["num_anchors"], loss_chunk_anchors=64)
-# Full-model dynamic compilation stalls before the first update on the tested 4K setup.
-train = dict(dmtp.train, torch_compile=False)
-logging = dict(dmtp.logging)
-data = dict(recipe_4k.data)
-finalize_cfg = dmtp.finalize_cfg
+seed = 42
+
+model = dict(
+    target_model_name_or_path=QWEN_3_8_27B,
+    block_size=7,
+    num_draft_layers=5,
+    target_layer_ids=[1, 16, 31, 46, 61],
+    mask_token_id=248063,  # <|fim_pad|>
+    num_anchors=512,
+    loss_chunk_anchors=64,
+    conv_kernel_size=3,
+    conv_group_size=64,
+    markov_rank=256,
+    markov_head_type="vanilla",
+    confidence_head_alpha=1.0,
+    confidence_head_with_markov=True,
+    ce_weights=[0.02677, 0.02085, 0.01624, 0.01265, 0.00985, 0.00767, 0.00597],
+    tv_weights=[0.4819, 0.3753, 0.2923, 0.2276, 0.1773, 0.1381, 0.1075],
+)
+
+train = dict(
+    trainer_cls=Qwen3DMTP7Trainer,
+    lr=6.0e-4,
+    warmup_ratio=0.04,
+    weight_decay=0.0,
+    precision="bf16",
+    local_batch_size=1,
+    global_batch_size=512,
+    num_train_epochs=10,
+    max_train_steps=None,
+    max_grad_norm=1.0,
+    sharding_strategy="no_shard",
+    torch_compile=False,
+)
+
+logging = dict(
+    logging_steps=10,
+    checkpointing_steps=3000,
+)
+
+data = dict(
+    train_data_path=PERFECTBLEND_4K_TRAIN_JSONL,
+    min_loss_tokens=14,
+    target_cache_path=None,
+    chat_template="qwen",
+    max_length=4096,
+    num_workers=4,
+)
+
+
+def finalize_cfg(cfg):
+    logging_cfg = dict(cfg["logging"])
+    project_name = str(cfg["project_name"])
+    exp_name = str(cfg["exp_name"])
+    logging_cfg["checkpoint_dir"] = os.path.join(
+        BASE_CKPT_DIR,
+        project_name,
+        exp_name,
+    )
+    logging_cfg["tensorboard_dir"] = os.path.join(
+        BASE_TB_DIR,
+        project_name,
+        exp_name,
+    )
+    cfg["logging"] = logging_cfg
+    return cfg
