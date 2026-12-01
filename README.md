@@ -70,6 +70,18 @@ Online runs use the experiment name `dspark_block7_qwen3_8_27b_online`.
 To train from an existing offline cache, set `target_cache_dir` explicitly.
 To resume a cached run, also supply its original `exp_name`.
 
+The [DMTP7 recipe](./config/dmtp7/dmtp7_qwen3_8_27b.py) uses the same Qwen target,
+online data, 128K window and 128 sampled anchors. Each context row combines teacher
+features with its known successor token. The five draft layers use DSpark full
+attention and separate attention and FFN slot convolutions. On the GPU training host, run
+
+```bash
+config_path=config/dmtp7/dmtp7_qwen3_8_27b.py bash scripts/train/train.sh
+```
+
+Evaluate the saved draft with `eval.py --target_name_or_path ... --draft_name_or_path ...`.
+See the [migration and validation record](./dev_record/2026-12-01-dmtp7-qwen3_8-27b.md).
+
 The [4K recipe](./config/dspark/dspark_qwen3_8_27b_4k.py) uses the Qwen3-14B
 training settings, including up to 512 anchors per sample and 10 epochs. It trains
 on `processed_data/4k/train.jsonl` in the `dspark_block7_qwen3_8_27b_online_4k_a512`

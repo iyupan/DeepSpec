@@ -20,6 +20,7 @@ from deepspec.eval.dspark.draft_ops import (
     forward_dspark_draft_block,
 )
 from deepspec.modeling.dspark.common import extract_context_feature
+from deepspec.modeling.dmtp import Qwen3DMTP7Model
 from deepspec.modeling.dspark.gemma4 import Gemma4DSparkModel
 from deepspec.modeling.dspark.qwen3 import Qwen3DSparkModel
 from deepspec.utils import jsonable
@@ -113,14 +114,8 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
             device=output_ids.device,
         )
         draft_input_ids[:, 0] = output_ids[:, start]
-        block_hidden = forward_dspark_draft_block(
-            model,
-            draft_input_ids=draft_input_ids,
-            position_ids=position_ids,
-            past_key_values_draft=context.past_key_values_draft,
-            target_hidden_states=context.target_hidden_states,
-            start=start,
-            block_size=self.max_proposal_tokens,
+        block_hidden = self._block_hidden(
+            context, output_ids, draft_input_ids, position_ids, start,
         )
         return build_dspark_proposal(
             model=model,
@@ -129,6 +124,13 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
             block_size=self.max_proposal_tokens,
             temperature=float(self.args.temperature),
             confidence_threshold=float(self.args.confidence_threshold),
+        )
+
+    def _block_hidden(self, context, output_ids, draft_input_ids, position_ids, start):
+        return forward_dspark_draft_block(
+            self.draft_model, draft_input_ids=draft_input_ids, position_ids=position_ids,
+            past_key_values_draft=context.past_key_values_draft, target_hidden_states=context.target_hidden_states,
+            start=start, block_size=self.max_proposal_tokens,
         )
 
     def _update(
@@ -223,3 +225,12 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
 
 class Gemma4DSparkEvaluator(Qwen3DSparkEvaluator):
     draft_model_cls = Gemma4DSparkModel
+
+
+class Qwen3DMTP7Evaluator(Qwen3DSparkEvaluator):
+    draft_model_cls = Qwen3DMTP7Model
+
+    def _block_hidden(self, context, output_ids, draft_input_ids, position_ids, start):
+        return self.draft_model.forward_draft_block(
+            output_ids, position_ids, start, context.target_hidden_states, context.past_key_values_draft
+        )

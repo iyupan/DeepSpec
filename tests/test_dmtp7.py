@@ -1,0 +1,217 @@
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+import torch.nn.functional as F
+from transformers import DynamicCache, Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+from deepspec.eval.dspark.evaluator import Qwen3DMTP7Evaluator
+from deepspec.modeling.dmtp import Qwen3DMTP7Model
+from deepspec.modeling.dmtp.loss import compute_dmtp7_loss
+from deepspec.modeling.dmtp.qwen3.modeling import SlotConv
+from deepspec.utils.config import load_config
+
+
+def tiny_model():
+    recipe = load_config("config/dmtp7/dmtp7_qwen3_8_27b.py")
+    args = recipe.model
+    args.update(target_layer_ids=[0, 1], num_draft_layers=2, num_anchors=12,
+                mask_token_id=47, conv_group_size=8, markov_rank=4)
+    target = Qwen3Config(hidden_size=16, intermediate_size=32, num_attention_heads=2,
+                         num_key_value_heads=1, head_dim=8, num_hidden_layers=3, vocab_size=48)
+    trainer = object.__new__(recipe.train.trainer_cls)
+    model = trainer._build_draft_model(target_config=target, model_args=args)
+    model.set_embedding_head_trainable(False)
+    return model, args, target
+
+
+class TestDMTP7(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(27)
+
+    def test_conv_boundaries_and_gradients(self):
+        conv = SlotConv(SimpleNamespace(hidden_size=4, conv_kernel_size=3,
+                                        block_size=7, conv_group_size=2)).double()
+        x = torch.randn(2, 21, 4, dtype=torch.float64, requires_grad=True)
+        prepared, coeff = conv.prepare(x)
+        torch.testing.assert_close(conv.finish(prepared, coeff), x)
+        with torch.no_grad():
+            for p in conv.parameters():
+                p.normal_(0, 0.2)
+        prepared, coeff = conv.prepare(x)
+        actual = conv.finish(prepared.tanh(), coeff)
+        blocks = x.reshape(2, 3, 7, 4)
+        delta = F.linear(blocks, conv.delta_weight).reshape(2, 3, 7, 2, 3, 2)
+
+        def reference(values, side):
+            rows = []
+            for slot in range(7):
+                total = 0
+                for offset in range(min(3, slot + 1)):
+                    weight = delta[:, :, slot, side, offset].repeat_interleave(2, dim=-1)
+                    total = total + values[:, :, slot - offset] * (conv.base_kernel[side, offset] + weight)
+                rows.append(total)
+            return torch.stack(rows, dim=2)
+
+        expected = reference(reference(blocks, 0).tanh(), 1).reshape_as(x)
+        torch.testing.assert_close(actual, expected)
+        for a, b in zip(torch.autograd.grad(actual.sum(), (x, *conv.parameters())),
+                        torch.autograd.grad(expected.sum(), (x, *conv.parameters()))):
+            torch.testing.assert_close(a, b)
+
+    def test_training_loss_and_reload(self):
+        model, args, _ = tiny_model()
+        ids = torch.randint(0, 47, (2, 18))
+        target = torch.randn(2, 18, 32)
+        last = torch.randn(2, 18, 16)
+        mask = torch.ones_like(ids)
+        mask[1] = 0
+        mask[0, 9] = 0
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+        with torch.compiler.set_stance("force_eager"):
+            outputs = model(ids, target, mask, last)
+            loss = compute_dmtp7_loss(outputs, args.ce_weights, args.tv_weights, 1)
+            loss.backward()
+            for layer in model.layers:
+                for conv in (layer.attention_conv, layer.mlp_conv):
+                    self.assertGreater(conv.delta_weight.grad.abs().sum().item(), 0)
+            self.assertIsNone(model.embed_tokens.weight.grad)
+            self.assertIsNone(model.lm_head.weight.grad)
+            optimizer.step()
+            zero = compute_dmtp7_loss(model(ids, target, mask * 0, last), args.ce_weights, args.tv_weights, 1)
+            self.assertEqual(zero.item(), 0)
+            zero.backward()
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            loaded = Qwen3DMTP7Model.from_pretrained(directory, attn_implementation="sdpa")
+            self.assertEqual(loaded.config.architectures, ["Qwen3DMTP7Model"])
+            for key, value in model.state_dict().items():
+                torch.testing.assert_close(loaded.state_dict()[key], value)
+
+    def test_dynamo_bf16_checkpointed_loss(self):
+        model, args, _ = tiny_model()
+        compiled = torch.compile(model.to(torch.bfloat16), backend="eager", dynamic=True)
+        ids = torch.arange(16).reshape(1, -1)
+        outputs = compiled(ids, torch.randn(1, 16, 32, dtype=torch.bfloat16),
+                           torch.ones_like(ids), torch.randn(1, 16, 16, dtype=torch.bfloat16))
+        loss = compute_dmtp7_loss(outputs, args.ce_weights, args.tv_weights, 1.)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None))
+
+    def test_loss_matches_dense_per_slot_reference(self):
+        model, args, _ = tiny_model()
+        hidden = torch.randn(2, 13, 7, 16, requires_grad=True)
+        teacher = torch.randn_like(hidden)
+        prev = torch.randint(48, hidden.shape[:-1])
+        labels = torch.randint(48, prev.shape)
+        mask = torch.rand(prev.shape) > 0.5
+        mask[:, :, -1] = False
+        output = model._project_blocks(hidden, teacher, prev, labels, mask, None)
+        actual = compute_dmtp7_loss(output, args.ce_weights, args.tv_weights, 1)
+        logits = model.lm_head(hidden) + model.markov_head.project_bias(model.markov_head.get_prev_embeddings(prev))
+        tv = (logits.softmax(-1) - model.lm_head(teacher).softmax(-1)).abs().sum(-1) / 2
+        ce = -logits.log_softmax(-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+        confidence = model.predict_confidence_step(hidden, prev)
+        bce = F.binary_cross_entropy_with_logits(confidence, 1-tv.detach(), reduction="none")
+        expected = hidden.new_zeros(())
+        for j in range(7):
+            valid = mask[:, :, j]
+            if valid.any():
+                expected = expected + (ce[:, :, j][valid].mean() * args.ce_weights[j]
+                                       + tv[:, :, j][valid].mean() * args.tv_weights[j]
+                                       + bce[:, :, j][valid].mean() * args.ce_weights[j] / sum(args.ce_weights))
+        torch.testing.assert_close(actual, expected)
+        parameters = (hidden, *model.confidence_head.parameters(), *model.markov_head.parameters())
+        for a, b in zip(torch.autograd.grad(actual, parameters), torch.autograd.grad(expected, parameters)):
+            torch.testing.assert_close(a, b)
+
+    @torch.inference_mode()
+    def test_training_blocks_match_incremental_sdpa(self):
+        model, _, _ = tiny_model()
+        model.eval()
+        # Activate the filters so this checks convolution boundaries in both layouts.
+        for layer in model.layers:
+            for conv in (layer.attention_conv, layer.mlp_conv):
+                conv.delta_weight.normal_(0, 0.02)
+        ids = torch.randint(47, (1, 24))
+        teacher = torch.randn(1, 24, 32)
+        positions = torch.arange(31).unsqueeze(0)
+        # Advance by 8, 3, and 1 tokens, matching full, partial, and zero acceptance.
+        anchors = torch.tensor([[3, 11, 14, 15]])
+        keep = torch.ones_like(anchors, dtype=torch.bool)
+        with patch("deepspec.modeling.dmtp.qwen3.modeling.sample_anchor_positions", return_value=(anchors, keep)), torch.compiler.set_stance("force_eager"):
+            full, _, _ = model._training_blocks(ids, teacher, torch.ones_like(ids))
+        model.set_attn_implementation("sdpa")
+        cache = DynamicCache()
+        for block, start in enumerate(anchors[0].tolist()):
+            cached = cache.get_seq_length()
+            actual = model.forward_draft_block(ids, positions, start, teacher[:, cached:start], cache)
+            torch.testing.assert_close(actual, full[:, 7*block:7*(block+1)], atol=2e-5, rtol=1e-4)
+            self.assertEqual(cache.get_seq_length(), start)
+
+    @torch.inference_mode()
+    def test_evaluator_matches_target_greedy(self):
+        draft, _, config = tiny_model()
+        draft.set_attn_implementation("sdpa")
+        target = Qwen3ForCausalLM(config).eval()
+        evaluator = object.__new__(Qwen3DMTP7Evaluator)
+        evaluator.target_model, evaluator.draft_model = target, draft.eval()
+        evaluator.args = SimpleNamespace(max_new_tokens=12, temperature=0., confidence_threshold=0.)
+        evaluator.confidence_head_recorder = None
+        prefix = torch.tensor([[2, 4, 8]])
+        result = evaluator.generate_one_sample(input_ids=prefix, stop_token_ids=None)
+        expected = prefix
+        for _ in range(12):
+            next_id = target(expected).logits[:, -1].argmax(-1, keepdim=True)
+            expected = torch.cat((expected, next_id), dim=1)
+        torch.testing.assert_close(result.output_ids, expected)
+
+    @torch.inference_mode()
+    def test_hybrid_verifier_commits_correct_context_after_rejection(self):
+        draft, _, _ = tiny_model()
+        draft.set_attn_implementation("sdpa")
+        config = Qwen3_5TextConfig(
+            vocab_size=48, hidden_size=16, intermediate_size=32, head_dim=8,
+            num_hidden_layers=3, num_attention_heads=2, num_key_value_heads=1,
+            layer_types=["linear_attention", "full_attention", "linear_attention"],
+            linear_key_head_dim=8, linear_value_head_dim=8,
+            linear_num_key_heads=1, linear_num_value_heads=2,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.,
+                             "partial_rotary_factor": 1., "mrope_section": [1, 1, 2]},
+        )
+        target = Qwen3_5ForCausalLM(config).eval()
+        evaluator = object.__new__(Qwen3DMTP7Evaluator)
+        evaluator.target_model, evaluator.draft_model = target, draft.eval()
+        evaluator.args = SimpleNamespace(max_new_tokens=16, temperature=0., confidence_threshold=0.)
+        evaluator.confidence_head_recorder = None
+        prefix = torch.tensor([[3, 6, 9]])
+        greedy = prefix
+        for _ in range(24):
+            greedy = torch.cat((greedy, target(greedy).logits[:, -1].argmax(-1, keepdim=True)), 1)
+
+        expected_accept = iter([7, 2, 0])
+        original_propose = evaluator._propose
+
+        def propose(**kwargs):
+            start = kwargs["start"]
+            ctx = kwargs["context"]
+            cached = ctx.past_key_values_draft.get_seq_length()
+            full = target(greedy[:, :start], output_hidden_states=True)
+            expected_features = torch.cat([full.hidden_states[i+1] for i in draft.target_layer_ids], dim=-1)
+            torch.testing.assert_close(ctx.target_hidden_states, expected_features[:, cached:])
+            proposal = original_propose(**kwargs)
+            accepted = next(expected_accept, 7)
+            tokens = greedy[:, start+1:start+8].clone()
+            if accepted < 7:
+                tokens[:, accepted] = (tokens[:, accepted] + 1) % config.vocab_size
+            proposal.verify_input_ids[:, 1:] = tokens
+            proposal.draft_probs = F.one_hot(tokens, config.vocab_size).float()
+            return proposal
+
+        with patch.object(evaluator, "_propose", side_effect=propose):
+            result = evaluator.generate_one_sample(input_ids=prefix, stop_token_ids=None)
+        self.assertEqual(result.accepted_draft_lengths[:3], [7, 2, 0])
+        torch.testing.assert_close(result.output_ids, greedy[:, :prefix.size(1)+16])

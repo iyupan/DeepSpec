@@ -1,0 +1,13 @@
+from deepspec.modeling.dspark.qwen3.config import build_draft_config as build_dspark_config
+
+
+def build_draft_config(target_config, model_args):
+    config = build_dspark_config(target_config, model_args)
+    config.architectures = ["Qwen3DMTP7Model"]
+    config.conv_kernel_size = model_args.conv_kernel_size
+    config.conv_group_size = model_args.conv_group_size
+    if any(len(weights) != config.block_size for weights in (model_args.ce_weights, model_args.tv_weights)):
+        raise ValueError("DMTP7 needs one CE and TV weight per slot")
+    if sum(model_args.ce_weights) <= 0 or min(*model_args.ce_weights, *model_args.tv_weights) < 0:
+        raise ValueError("Slot weights must be nonnegative with a positive total CE weight")
+    return config

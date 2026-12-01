@@ -3,7 +3,6 @@ from deepspec.modeling.eagle3.gemma4 import Gemma4Eagle3Model
 from deepspec.modeling.eagle3.gemma4.config import (
     build_draft_config as build_gemma4_eagle3_config,
 )
-from deepspec.modeling.eagle3.loss import compute_eagle3_loss
 from deepspec.modeling.eagle3.qwen3 import Qwen3Eagle3Model
 from deepspec.modeling.eagle3.qwen3.config import (
     build_draft_config as build_qwen3_eagle3_config,
@@ -22,6 +21,8 @@ class Qwen3Eagle3Trainer(BaseTrainer):
         return Qwen3Eagle3Model(draft_config)
 
     def run_batch(self, batch):
+        from deepspec.modeling.eagle3.loss import compute_eagle3_loss
+
         return compute_eagle3_loss(
             model=self.model,
             batch=batch,

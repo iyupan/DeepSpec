@@ -200,6 +200,7 @@ class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
 
 class Qwen3DSparkModel(Qwen3PreTrainedModel):
     _no_split_modules = ["Qwen3DSparkDecoderLayer"]
+    decoder_layer_cls = Qwen3DSparkDecoderLayer
 
     def __init__(self, config) -> None:
         super().__init__(config)
@@ -231,7 +232,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         )
         self.layers = nn.ModuleList(
             [
-                Qwen3DSparkDecoderLayer(config, layer_idx)
+                self.decoder_layer_cls(config, layer_idx)
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
@@ -358,7 +359,11 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         ).squeeze(1)
         return sampled_token_ids, step_logits
 
-    def _forward_backbone(
+    def _forward_backbone(self, *, target_hidden_states, **kwargs):
+        context = self.hidden_norm(self.fc(target_hidden_states))
+        return self._run_layers(target_hidden_states=context, **kwargs)
+
+    def _run_layers(
         self,
         *,
         position_ids: torch.LongTensor,
@@ -370,7 +375,6 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         **kwargs,
     ) -> torch.Tensor:
         hidden_states = noise_embedding
-        target_hidden_states = self.hidden_norm(self.fc(target_hidden_states))
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         for layer in self.layers:
             hidden_states = layer(
@@ -385,13 +389,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             )
         return self.norm(hidden_states)
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        target_hidden_states: torch.Tensor,
-        loss_mask: torch.Tensor,
-        target_last_hidden_states: Optional[torch.Tensor] = None,
-    ) -> DSparkForwardOutput:
+    def _training_blocks(self, input_ids, target_hidden_states, loss_mask):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
@@ -426,6 +424,20 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             attention_mask=dspark_attn_mask,
         )
 
+        return output_hidden, anchor_positions, block_keep_mask
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        loss_mask: torch.Tensor,
+        target_last_hidden_states: Optional[torch.Tensor] = None,
+    ) -> DSparkForwardOutput:
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+        output_hidden, anchor_positions, block_keep_mask = self._training_blocks(
+            input_ids, target_hidden_states, loss_mask
+        )
         num_blocks = anchor_positions.size(1)
         output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
 
@@ -444,7 +456,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             2,
             safe_label_indices,
         )
-        aligned_target_logits = None
+        aligned_target_hidden = None
         if target_last_hidden_states is not None:
             target_pred_indices = (safe_label_indices - 1).clamp(min=0)
             aligned_target_hidden = torch.gather(
@@ -462,7 +474,6 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
                     target_last_hidden_states.size(-1),
                 ),
             )
-            aligned_target_logits = self.compute_logits(aligned_target_hidden)
         eval_mask = build_eval_mask(
             seq_len=seq_len,
             loss_mask=loss_mask,
@@ -479,19 +490,6 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]],
             dim=-1,
         )
-        draft_logits = self.compute_logits(output_hidden).reshape(
-            bsz,
-            num_blocks,
-            self.block_size,
-            -1,
-        )
-        if self.markov_head is not None:
-            draft_logits = self.markov_head.apply_block_logits(
-                draft_logits,
-                token_ids=prev_token_ids,
-                hidden_states=output_hidden_4d,
-            )
-
         log_sampler_stats(
             seq_len=seq_len,
             loss_mask=loss_mask,
@@ -501,6 +499,21 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             num_anchors=self.num_anchors,
         )
 
+        return self._project_blocks(
+            output_hidden_4d, aligned_target_hidden, prev_token_ids,
+            target_ids, eval_mask, block_keep_mask,
+        )
+
+    def _project_blocks(self, output_hidden_4d, aligned_target_hidden, prev_token_ids,
+                        target_ids, eval_mask, block_keep_mask):
+        aligned_target_logits = (
+            self.compute_logits(aligned_target_hidden) if aligned_target_hidden is not None else None
+        )
+        draft_logits = self.compute_logits(output_hidden_4d)
+        if self.markov_head is not None:
+            draft_logits = self.markov_head.apply_block_logits(
+                draft_logits, token_ids=prev_token_ids, hidden_states=output_hidden_4d,
+            )
         confidence_pred = None
         if self.confidence_head is not None:
             if self.confidence_head_with_markov:
