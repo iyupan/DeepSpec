@@ -202,11 +202,13 @@ def validate_target_cache_manifest(*, cache_dir: str, manifest):
 
 def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path):
     manifest = train_dataset.manifest
-    expected_layer_ids = [int(layer_id) for layer_id in draft_model.target_layer_ids]
-    assert [int(layer_id) for layer_id in manifest["target_layer_ids"]] == expected_layer_ids, (
-        "Target cache target_layer_ids do not match draft model configuration: "
-        f"{manifest['target_layer_ids']} != {expected_layer_ids}"
-    )
+    # Final-hidden-only drafts can consume any intermediate-layer selection.
+    if draft_model.target_layer_ids is not None:
+        expected_layer_ids = [int(layer_id) for layer_id in draft_model.target_layer_ids]
+        assert [int(layer_id) for layer_id in manifest["target_layer_ids"]] == expected_layer_ids, (
+            "Target cache target_layer_ids do not match draft model configuration: "
+            f"{manifest['target_layer_ids']} != {expected_layer_ids}"
+        )
     assert int(manifest["hidden_size"]) == int(draft_model.config.hidden_size), (
         "Target cache hidden_size does not match draft model hidden size: "
         f"{manifest['hidden_size']} != {draft_model.config.hidden_size}"
