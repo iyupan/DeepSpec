@@ -17,6 +17,7 @@ from deepspec.utils import (
     print_on_local_main,
     safe_symlink,
 )
+from deepspec.utils.config import finalize_config, load_config
 
 
 TRAIN_CONFIG_FILE_NAME = "train_config.py"
@@ -81,6 +82,42 @@ def load_resume_draft_model(
     return resumed_model
 
 
+def _resume_micro_step(
+    checkpoint, *, checkpoint_dir, world_size, local_batch_size,
+    gradient_accumulation_steps, sharding_strategy,
+):
+    saved_world = int(checkpoint["world_size"])
+    saved_local_batch = int(checkpoint["local_batch_size"])
+    saved_micro_step = int(checkpoint["next_micro_step"])
+    if saved_local_batch != local_batch_size:
+        raise ValueError(f"Resume requires the original local batch size {saved_local_batch}")
+    if world_size > saved_world:
+        raise ValueError(f"Cannot expand a {saved_world}-rank checkpoint to {world_size} ranks")
+
+    global_batch_size = world_size * local_batch_size * gradient_accumulation_steps
+    if world_size < saved_world:
+        # Legacy rank files only record these settings in the saved training recipe.
+        saved_train = checkpoint
+        if "sharding_strategy" not in saved_train:
+            recipe_path = os.path.join(checkpoint_dir, TRAIN_CONFIG_FILE_NAME)
+            saved_train = finalize_config(load_config(recipe_path)).train
+        if saved_train["sharding_strategy"] != "no_shard" or sharding_strategy != "no_shard":
+            raise ValueError("Resuming on fewer ranks requires no_shard for both runs")
+        if int(saved_train["global_batch_size"]) != global_batch_size:
+            raise ValueError(
+                f"Resuming on fewer ranks requires the original global batch size "
+                f"{saved_train['global_batch_size']}, got {global_batch_size}"
+            )
+
+    # The sampler stripes each epoch's permutation over the current ranks.
+    # Preserve the global sample offset at the last completed optimizer update.
+    consumed_samples = saved_micro_step * saved_local_batch * saved_world
+    completed_steps, remainder = divmod(consumed_samples, global_batch_size)
+    if remainder:
+        raise ValueError("Checkpoint is not aligned to an optimizer update")
+    return completed_steps * gradient_accumulation_steps
+
+
 def load_training_state(
     *,
     resume_checkpoint_dir: str,
@@ -90,27 +127,20 @@ def load_training_state(
     local_batch_size: int,
     gradient_accumulation_steps: int,
     micro_batches_per_epoch: int,
+    sharding_strategy: str | None = None,
 ) -> TrainingResumeState:
     state_path = _rank_training_state_path(resume_checkpoint_dir, global_rank)
     assert os.path.exists(state_path)
 
     checkpoint = torch.load(state_path, map_location="cpu", weights_only=False)
-    optimizer.load_state_dict(checkpoint["optimizer"])
-
-    next_micro_step = int(checkpoint["next_micro_step"])
-    assert next_micro_step % gradient_accumulation_steps == 0, (
-        "next_micro_step must be aligned with gradient_accumulation_steps."
+    if int(checkpoint["global_rank"]) != global_rank:
+        raise ValueError(f"Wrong training state for rank {global_rank}: {state_path}")
+    next_micro_step = _resume_micro_step(
+        checkpoint, checkpoint_dir=resume_checkpoint_dir, world_size=world_size,
+        local_batch_size=local_batch_size, gradient_accumulation_steps=gradient_accumulation_steps,
+        sharding_strategy=sharding_strategy,
     )
-
-    saved_rank = int(checkpoint["global_rank"])
-    assert saved_rank == int(global_rank)
-    
-    saved_world_size = int(checkpoint["world_size"])
-    assert saved_world_size == int(world_size)
-    
-    saved_local_batch_size = int(checkpoint["local_batch_size"])
-    assert saved_local_batch_size == int(local_batch_size)
-
+    optimizer.load_state_dict(checkpoint["optimizer"])
     torch.set_rng_state(checkpoint["torch_rng"])
     torch.cuda.set_rng_state(checkpoint["torch_cuda_rng"])
     np.random.set_state(checkpoint["numpy_rng"])
@@ -128,7 +158,7 @@ def load_training_state(
     print_on_local_main(
         f"Resumed from {resume_checkpoint_dir}: "
         f"next_micro_step={next_micro_step}, global_step={global_step}, "
-        f"epoch={current_epoch}"
+        f"epoch={current_epoch}, world_size={checkpoint['world_size']} -> {world_size}"
     )
     return TrainingResumeState(next_micro_step=next_micro_step)
 
@@ -169,6 +199,7 @@ def save_checkpoint(
         global_rank=global_rank,
         world_size=world_size,
         local_batch_size=local_batch_size,
+        sharding_strategy=train_config.train.sharding_strategy,
     )
     torch.save(
         training_state,
@@ -200,6 +231,7 @@ def _serialize_training_state(
     global_rank: int,
     world_size: int,
     local_batch_size: int,
+    sharding_strategy: str,
 ):
     assert next_micro_step % gradient_accumulation_steps == 0, (
         "next_micro_step must be aligned with gradient_accumulation_steps at "
@@ -212,6 +244,8 @@ def _serialize_training_state(
         "global_rank": int(global_rank),
         "world_size": int(world_size),
         "local_batch_size": int(local_batch_size),
+        "global_batch_size": int(local_batch_size * world_size * gradient_accumulation_steps),
+        "sharding_strategy": sharding_strategy,
         "torch_rng": torch.get_rng_state(),
         "torch_cuda_rng": torch.cuda.get_rng_state(),
         "numpy_rng": np.random.get_state(),

@@ -147,6 +147,16 @@ node 0's reachable address. All nodes use the same `MASTER_PORT` (default 6000)
 and number of visible GPUs. The launcher respects `CUDA_VISIBLE_DEVICES`; when
 unset it selects `HOST_GPU_NUM` devices (default 8).
 
+To resume a `no_shard` run on fewer GPUs, wait for the checkpoint save to
+finish, stop the old job and relaunch with the same `OUTPUT_DIR`, `EXP_NAME`,
+data and training recipe. Set the cluster variables for the new node count.
+With a global batch of 512 and one sample per GPU, moving from 32 to 16 GPUs
+automatically changes gradient accumulation from 16 to 32. Training restores
+the optimizer and learning rate and continues from the same global sample
+offset. Each surviving rank restores its own RNG state; random anchor samples
+and subsequent losses can differ after resizing. Older checkpoints use their
+saved `train_config.py` to verify the original batch size and sharding mode.
+
 DSpark, DMTP7 and MTP7 log `train/accept_rate@0` through `@6` and
 `train/tv_loss@0` through `@6` for seven-position drafts. Slot 0 is the
 first prediction. TV is half the L1 distance between draft and teacher

@@ -230,6 +230,7 @@ class BaseTrainer:
                 local_batch_size=int(self.args.train.local_batch_size),
                 gradient_accumulation_steps=self.gradient_accumulation_steps,
                 micro_batches_per_epoch=self.micro_batches_per_epoch,
+                sharding_strategy=self.args.train.sharding_strategy,
             )
             self.next_micro_step = resume_state.next_micro_step
         else:
