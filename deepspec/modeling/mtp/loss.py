@@ -46,9 +46,15 @@ def compute_mtp7_loss(outputs, ce_weights, tv_weights):
         world = dist.get_world_size()
     weights = sums.new_tensor([ce_weights, tv_weights])
     loss = (sums[:2] * weights / counts.clamp_min(1)).sum() * world
-    for step, count in enumerate(local_counts, start=1):
+    for slot, count in enumerate(local_counts):
+        # Shared draft tags use zero-based slots. Keep the original one-based
+        # MTP tags so existing runs can be resumed on the same curves.
+        step = slot + 1
+        distance = sums[1, slot].detach()
+        add_metric(f"tv_loss@{slot}", distance, den=count)
+        add_metric(f"accept_rate@{slot}", count - distance, den=count)
         for name, values in zip(("ce", "tv", "teacher_top1"), sums):
-            add_metric(f"{name}@{step}", values[step - 1], den=count)
+            add_metric(f"{name}@{step}", values[slot], den=count)
         add_metric(f"valid_tokens@{step}", count, reduction="dp_sum")
     add_metric("loss", loss, reduction="mean")
     return loss

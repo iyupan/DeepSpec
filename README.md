@@ -124,6 +124,15 @@ node 0's reachable address. All nodes use the same `MASTER_PORT` (default 6000)
 and number of visible GPUs. The launcher respects `CUDA_VISIBLE_DEVICES`; when
 unset it selects `HOST_GPU_NUM` devices (default 8).
 
+DSpark, DMTP7 and MTP7 log `train/accept_rate@0` through `@6` and
+`train/tv_loss@0` through `@6` for seven-position drafts. Slot 0 is the
+first prediction. TV is half the L1 distance between draft and teacher
+probabilities. The acceptance metric averages `1 - TV` at valid training
+positions. Both use token counts across microbatches and ranks, before any
+training loss weights. A slot with zero valid tokens in the logging window
+reports zero for both metrics. MTP7 also retains its one-based `train/tv@1`
+through `@7` tags.
+
 To evaluate, give `eval.py` the same target and the saved DSpark checkpoint.
 Add `--enable-thinking` to evaluate prompts using the thinking template.
 

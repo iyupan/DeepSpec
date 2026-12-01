@@ -57,34 +57,10 @@ def _compute_local_probabilistic_stats(
     return tau_prob_sum, pos_accept_sums
 
 
-def _compute_accept_rate_3d(
-    *,
-    outputs: DSparkForwardOutput,
-    aligned_target_logits: Optional[torch.Tensor],
-) -> Optional[torch.Tensor]:
-    if aligned_target_logits is None:
-        return None
-    draft_probs = torch.softmax(outputs.draft_logits.float(), dim=-1)
+def _compute_l1_per_token(draft_logits, aligned_target_logits):
+    draft_probs = torch.softmax(draft_logits.float(), dim=-1)
     target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
-    accept_rate_3d = 1.0 - 0.5 * (draft_probs - target_probs).abs().sum(dim=-1)
-    return accept_rate_3d.clamp_(0.0, 1.0)
-
-
-def _compute_local_l1_term(
-    *,
-    outputs: DSparkForwardOutput,
-    aligned_target_logits: Optional[torch.Tensor],
-    loss_weight_mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    zero = outputs.draft_logits.new_zeros((), dtype=torch.float32)
-    if aligned_target_logits is None:
-        return zero, zero
-    draft_probs = torch.softmax(outputs.draft_logits.float(), dim=-1)
-    target_probs = torch.softmax(aligned_target_logits.float(), dim=-1)
-    l1_dist_per_token = (draft_probs - target_probs).abs().sum(dim=-1)
-    l1_loss_num = (l1_dist_per_token * loss_weight_mask).sum()
-    l1_loss_den = loss_weight_mask.sum()
-    return l1_loss_num, l1_loss_den
+    return (draft_probs - target_probs).abs().sum(dim=-1)
 
 
 def _collect_local_terms(
@@ -113,20 +89,19 @@ def _collect_local_terms(
     ce_loss_num = (loss_per_token * flat_weights).sum()
     ce_loss_den = flat_weights.sum()
     aligned_target_logits = outputs.aligned_target_logits
-    accept_rate_3d = _compute_accept_rate_3d(
-        outputs=outputs,
-        aligned_target_logits=aligned_target_logits,
-    )
+    l1_per_token = accept_rate_3d = pos_tv_sums = None
+    if aligned_target_logits is not None:
+        l1_per_token = _compute_l1_per_token(draft_logits, aligned_target_logits)
+        tv_per_token = 0.5 * l1_per_token.detach()
+        accept_rate_3d = (1.0 - tv_per_token).clamp_(0.0, 1.0)
+        pos_tv_sums = (tv_per_token * eval_mask).sum(dim=(0, 1))
     zero = ce_loss_num.new_zeros(())
     assert l1_loss_alpha <= 0 or aligned_target_logits is not None, (
         "aligned_target_logits is required when l1_loss_alpha > 0."
     )
     if l1_loss_alpha > 0:
-        l1_loss_num, l1_loss_den = _compute_local_l1_term(
-            outputs=outputs,
-            aligned_target_logits=aligned_target_logits,
-            loss_weight_mask=loss_weight_mask,
-        )
+        l1_loss_num = (l1_per_token * loss_weight_mask).sum()
+        l1_loss_den = loss_weight_mask.sum()
     else:
         l1_loss_num = zero
         l1_loss_den = zero
@@ -190,6 +165,8 @@ def _collect_local_terms(
     }
 
     for pos_idx in range(block_size):
+        if pos_tv_sums is not None:
+            add_metric(f"tv_loss@{pos_idx}", pos_tv_sums[pos_idx], den=pos_total_counts[pos_idx])
         add_metric(
             f"accept_rate@{pos_idx}",
             pos_accept_sums[pos_idx],

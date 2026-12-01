@@ -16,6 +16,7 @@ def compute_dmtp7_loss(outputs, ce_weights, tv_weights, confidence_weight):
     weights = torch.stack((ce, tv, confidence_weight * ce / ce.sum()))
     terms = (sums * weights / counts.clamp_min(1)).sum(-1) * world
     for slot, (count, distance) in enumerate(zip(local_counts, sums[1].detach())):
+        add_metric(f"tv_loss@{slot}", distance, den=count)
         add_metric(f"accept_rate@{slot}", count - distance, den=count, tag="train")
     for name, term in zip(("ce_loss_weighted", "tv_loss_weighted", "confidence_loss_weighted"), terms):
         add_metric(name, term.detach(), reduction="mean", tag="train")
