@@ -1,6 +1,7 @@
 import torch
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, flex_attention
-from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention, apply_rotary_pos_emb
+from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention, apply_rotary_pos_emb
 
 from deepspec.modeling.eagle3.common import compile_friendly_flex_attention
 
@@ -57,14 +58,28 @@ def attend_to_sources(query, sources, mask):
     return torch.cat(outputs, dim=2) if len(outputs) > 1 else outputs[0]
 
 
+def _attend_step(module, hidden, rotary, history, mask, query, gate=None):
+    shape = (*hidden.shape[:2], -1, module.head_dim)
+    query = module.q_norm(query.reshape(shape)).transpose(1, 2)
+    key = module.k_norm(module.k_proj(hidden).view(shape)).transpose(1, 2)
+    value = module.v_proj(hidden).view(shape).transpose(1, 2)
+    query, key = apply_rotary_pos_emb(query, key, *rotary)
+    source = (key.contiguous(), value.contiguous())
+    output = attend_to_sources(query, (*history, source), mask)
+    output = output.transpose(1, 2).reshape(*hidden.shape[:2], -1)
+    if gate is not None:
+        output = output * gate.reshape_as(output).sigmoid()
+    return module.o_proj(output), source
+
+
+class NativeMTPAttention(Qwen3_5Attention):
+    def forward(self, hidden, rotary, history, mask):
+        # Each head stores its own query followed by its gate in the checkpoint.
+        packed = self.q_proj(hidden).view(*hidden.shape[:2], -1, 2 * self.head_dim)
+        query, gate = packed.chunk(2, dim=-1)
+        return _attend_step(self, hidden, rotary, history, mask, query, gate)
+
+
 class MTPAttention(Qwen3Attention):
     def forward(self, hidden, rotary, history, mask):
-        shape = (*hidden.shape[:2], -1, self.head_dim)
-        query = self.q_norm(self.q_proj(hidden).view(shape)).transpose(1, 2)
-        key = self.k_norm(self.k_proj(hidden).view(shape)).transpose(1, 2)
-        value = self.v_proj(hidden).view(shape).transpose(1, 2)
-        query, key = apply_rotary_pos_emb(query, key, *rotary)
-        source = (key.contiguous(), value.contiguous())
-        output = attend_to_sources(query, (*history, source), mask)
-        output = output.transpose(1, 2).reshape(*hidden.shape[:2], -1)
-        return self.o_proj(output), source
+        return _attend_step(self, hidden, rotary, history, mask, self.q_proj(hidden))

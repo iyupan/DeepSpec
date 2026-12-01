@@ -1,18 +1,24 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from safetensors.torch import save_file
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5DecoderLayer, Qwen3_5RMSNorm, Qwen3_5TextRotaryEmbedding,
+)
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from deepspec.modeling.mtp.loss import compute_mtp7_loss
+from deepspec.modeling.mtp.qwen3.checkpoint import load_native_mtp
 from deepspec.modeling.mtp.qwen3.attention import attend_to_sources, causal_prefix_mask
 from deepspec.trainer.ckpt_manager import load_resume_draft_model
 from deepspec.utils.config import load_config
 
 
-def tiny_trainer():
+def tiny_trainer(native=True):
     recipe = load_config("config/mtp7/mtp7_qwen3_8_27b_4k.py")
     recipe.model.loss_chunk_tokens = 3
     config = Qwen3_5TextConfig(
@@ -21,8 +27,9 @@ def tiny_trainer():
         layer_types=["linear_attention", "full_attention"], linear_key_head_dim=8,
         linear_value_head_dim=8, linear_num_key_heads=1, linear_num_value_heads=2,
         rope_parameters={"rope_type": "default", "rope_theta": 10000.,
-                         "partial_rotary_factor": 1., "mrope_section": [1, 1, 2]},
+                         "partial_rotary_factor": 0.5, "mrope_section": [1, 1, 0]},
     )
+    config.mtp_num_hidden_layers = int(native)
     target = Qwen3_5ForCausalLM(config).eval()
     trainer = object.__new__(recipe.train.trainer_cls)
     trainer.target_backbone = target.base_model
@@ -36,6 +43,82 @@ def tiny_trainer():
 class TestMTP7(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(7)
+
+    def test_native_checkpoint_matches_reference_decoder(self):
+        trainer, target = tiny_trainer()
+        model = trainer.draft_model
+        config = target.config
+        config._attn_implementation = "sdpa"
+        layer = Qwen3_5DecoderLayer(config, 1)
+        rotary = Qwen3_5TextRotaryEmbedding(config)
+        fc = torch.nn.Linear(32, 16, bias=False)
+        norms = torch.nn.ModuleDict({name: Qwen3_5RMSNorm(16, eps=config.rms_norm_eps)
+                                     for name in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm")})
+        weights = {f"mtp.layers.0.{key}": value for key, value in layer.state_dict().items()}
+        weights.update({f"mtp.{key}": value for key, value in norms.state_dict().items()})
+        weights["mtp.fc.weight"] = fc.weight.detach()
+        for name, tensor in weights.items():
+            if "norm" in name:
+                tensor.normal_(0., 0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            save_file(weights, path / "model.safetensors")
+            load_native_mtp(model, path)
+            shards = {key: f"part-{i % 2}.safetensors" for i, key in enumerate(weights)}
+            for shard in set(shards.values()):
+                save_file({key: weights[key] for key in weights if shards[key] == shard}, path / shard)
+            index_path = path / "model.safetensors.index.json"
+            index_path.write_text(json.dumps({"weight_map": shards}))
+            load_native_mtp(model, path)
+            del shards["mtp.norm.weight"]
+            index_path.write_text(json.dumps({"weight_map": shards}))
+            with self.assertRaisesRegex(ValueError, "mtp.norm.weight"):
+                load_native_mtp(model, path)
+
+        ids = torch.randint(48, (2, 13))
+        previous = torch.randn(2, 13, 16)
+        positions = (torch.arange(13) + 32000)[None, :]
+        joint = torch.cat((norms["pre_fc_norm_embedding"](model.embed_tokens(ids)),
+                           norms["pre_fc_norm_hidden"](previous)), -1)
+        fused = fc(joint)
+        mask = torch.full((13, 13), float("-inf")).triu(1)[None, None]
+        expected = norms["norm"](layer(fused, attention_mask=mask,
+                                       position_embeddings=rotary(fused, positions)))
+        prefix_mask = causal_prefix_mask(13, ids.device)
+        actual, source = model.draft_step(previous, ids, positions, (), prefix_mask)
+        torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
+
+        # Follow the last prefix row for six further tokens. Re-run a native
+        # causal decoder over the entire growing prefix as the serial reference.
+        history = (source,)
+        for step in range(1, 7):
+            ids = torch.randint(48, ids.shape)
+            joint = torch.cat((norms["pre_fc_norm_embedding"](model.embed_tokens(ids[:, -1:])),
+                               norms["pre_fc_norm_hidden"](expected[:, -1:])), dim=-1)
+            fused = torch.cat((fused, fc(joint)), dim=1)
+            n = fused.size(1)
+            causal = torch.full((n, n), float("-inf")).triu(1)[None, None]
+            full_positions = torch.arange(32000, 32000 + n)[None, :]
+            expected = norms["norm"](layer(fused, attention_mask=causal,
+                                           position_embeddings=rotary(fused, full_positions)))
+            actual, source = model.draft_step(actual, ids, positions + step, history, prefix_mask)
+            history += (source,)
+            torch.testing.assert_close(actual[:, -1], expected[:, -1], atol=3e-6, rtol=2e-5)
+        self.assertEqual(model.rotary_emb.inv_freq.numel(), 2)
+        bf16 = fused.bfloat16()
+        for got, want in zip(model.bfloat16().rotary_emb(bf16, positions), rotary(bf16, positions)):
+            torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    def test_legacy_draft_reload(self):
+        trainer, _ = tiny_trainer(native=False)
+        model = trainer.draft_model
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            restored = type(model).from_pretrained(directory)
+        self.assertFalse(restored.native_qwen_mtp)
+        self.assertEqual(restored.attention.q_proj.out_features, 16)
+        for got, want in zip(restored.parameters(), model.parameters()):
+            torch.testing.assert_close(got, want)
 
     def test_joint_attention_and_gradients(self):
         length = 131  # Cross a full sparse block and end on a partial one.

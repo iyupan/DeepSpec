@@ -4,7 +4,7 @@ import config.dspark.dspark_qwen3_8_27b as recipe
 from deepspec.trainer.mtp7_trainer import Qwen3MTP7Trainer
 
 project_name = recipe.project_name
-exp_name = "mtp7_qwen3_8_27b_online"
+exp_name = "mtp7_qwen3_8_27b_native_online"
 seed = recipe.seed
 model = dict(
     target_model_name_or_path=recipe.model["target_model_name_or_path"],

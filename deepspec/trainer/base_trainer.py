@@ -291,13 +291,13 @@ class BaseTrainer:
     def _build_draft_model(self, *, target_config, model_args):
         raise NotImplementedError
 
-    def _wrap_with_fsdp(self, model):
+    def _wrap_with_fsdp(self, model, *, ignored_modules=None):
         fsdp_kwargs = _build_fsdp_kwargs(
             sharding_strategy_name=self.args.train.sharding_strategy,
             precision_dtype=self.precision_dtype,
             world_size=self.world_size,
         )
-        return FSDP(model, **fsdp_kwargs)
+        return FSDP(model, ignored_modules=ignored_modules, **fsdp_kwargs)
 
     def _build_train_data(self):
         if self.target_backbone is not None:
