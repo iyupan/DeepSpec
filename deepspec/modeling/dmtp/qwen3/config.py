@@ -4,6 +4,7 @@ from deepspec.modeling.dspark.qwen3.config import build_draft_config as build_ds
 def build_draft_config(target_config, model_args):
     config = build_dspark_config(target_config, model_args)
     config.architectures = ["Qwen3DMTP7Model"]
+    config.loss_chunk_anchors = model_args.get("loss_chunk_anchors", 8)
     config.conv_kernel_size = model_args.conv_kernel_size
     config.conv_group_size = model_args.conv_group_size
     if any(len(weights) != config.block_size for weights in (model_args.ce_weights, model_args.tv_weights)):

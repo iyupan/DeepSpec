@@ -90,6 +90,24 @@ class TestDMTP7(unittest.TestCase):
             for key, value in model.state_dict().items():
                 torch.testing.assert_close(loaded.state_dict()[key], value)
 
+    def test_skip_padding_preserves_sampled_anchors(self):
+        model, _, _ = tiny_model()
+        model.num_anchors = 192
+        length = 140
+        ids = torch.arange(length).remainder(47).repeat(2, 1)
+        target = torch.randn(2, length, 32)
+        mask = torch.zeros_like(ids)
+        mask[0, 1:69] = 1
+        mask[1, 2:9] = 1
+        with torch.compiler.set_stance("force_eager"):
+            output, anchors, keep = model._training_blocks(ids, target, mask)
+            self.assertEqual(output.shape[1], 128 * model.block_size)
+            for row, expected in enumerate((torch.arange(1, 68), torch.arange(2, 8))):
+                torch.testing.assert_close(anchors[row, keep[row]], expected)
+            _, empty, keep = model._training_blocks(ids, target, mask * 0)
+            self.assertEqual(empty.shape[1], 64)
+            self.assertFalse(keep.any())
+
     def test_dynamo_bf16_checkpointed_loss(self):
         model, args, _ = tiny_model()
         compiled = torch.compile(model.to(torch.bfloat16), backend="eager", dynamic=True)
@@ -103,7 +121,8 @@ class TestDMTP7(unittest.TestCase):
 
     def test_loss_matches_dense_per_slot_reference(self):
         model, args, _ = tiny_model()
-        hidden = torch.randn(2, 13, 7, 16, requires_grad=True)
+        model.loss_chunk_anchors = 64
+        hidden = torch.randn(2, 67, 7, 16, requires_grad=True)
         teacher = torch.randn_like(hidden)
         prev = torch.randint(48, hidden.shape[:-1])
         labels = torch.randint(48, prev.shape)

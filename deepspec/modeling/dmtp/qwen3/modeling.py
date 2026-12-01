@@ -72,6 +72,9 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
     def __init__(self, config):
         super().__init__(config)
         hidden = config.hidden_size
+        self.loss_chunk_anchors = getattr(config, "loss_chunk_anchors", 8)
+        if self.loss_chunk_anchors < 1:
+            raise ValueError("loss_chunk_anchors must be positive")
         self.prev_norm = Qwen3RMSNorm(hidden, eps=config.rms_norm_eps)
         self.emb_norm = Qwen3RMSNorm(hidden, eps=config.rms_norm_eps)
         self.prev_proj = nn.Linear(2 * hidden, hidden, bias=False)
@@ -103,6 +106,13 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
             seq_len=length, loss_mask=loss_mask,
             num_anchors=self.num_anchors, device=input_ids.device,
         )
+        # Sampling puts all valid anchors first. Drop buckets containing only padding
+        # before attention, slot convolutions and the vocabulary projections.
+        if not torch.compiler.is_compiling() and anchors.size(1) > 64:
+            valid = max(1, int(keep.sum(dim=1).max().item()))
+            bucket_end = ((valid + 63) // 64) * 64
+            anchors = anchors[:, :bucket_end]
+            keep = keep[:, :bucket_end]
         # The last context row has no successor and is invisible to every query.
         successor_ids = torch.cat((input_ids[:, 1:], input_ids[:, -1:]), dim=1)
         fused = self._fuse(target_hidden_states, successor_ids)
@@ -161,7 +171,7 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
         # only slot sums also keeps the full [B, anchors, 7, vocab] off the FSDP boundary.
         tensors = (output_hidden_4d, aligned_target_hidden, prev_token_ids, target_ids, eval_mask)
         sums = 0
-        for start in range(0, eval_mask.size(1), 8):
-            chunk = [value[:, start:start + 8] for value in tensors]
+        for start in range(0, eval_mask.size(1), self.loss_chunk_anchors):
+            chunk = [value[:, start:start + self.loss_chunk_anchors] for value in tensors]
             sums = sums + checkpoint(self._chunk_loss_sums, *chunk, use_reentrant=False)
         return sums, eval_mask.sum((0, 1)).float()
