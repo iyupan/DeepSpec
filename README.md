@@ -127,6 +127,8 @@ export MODEL_PATH=/extra_panyu/hf/model/Qwen/Qwen3.8-27B
 export OUTPUT_DIR=/extra_panyu/exp/DeepSpec
 export EXP_NAME=mtp7_4k_run1
 export SAVE_STEPS=500
+# Optional peak learning rate for a new run
+export LR=0.0003
 ```
 
 Use the following job command:
@@ -138,6 +140,7 @@ bash /extra_panyu/project/DeepSpec/scripts/train/launch_parallel.sh
 With this absolute output path, checkpoints and TensorBoard events go to
 `$OUTPUT_DIR/$EXP_NAME/`. `SAVE_STEPS` sets the checkpoint interval in optimizer
 steps. Optionally set `MAX_TRAIN_STEPS` to the total optimizer step limit.
+On resume, the optimizer and scheduler restore the learning rate from the checkpoint.
 Unset overrides use the recipe defaults. Explicit command-line options take
 precedence over environment values.
 

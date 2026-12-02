@@ -56,6 +56,9 @@ add_string_opt() {
 add_string_opt model.target_model_name_or_path "${MODEL_PATH:-}"
 add_string_opt project_name "${OUTPUT_DIR:-}"
 add_string_opt exp_name "${EXP_NAME:-}"
+if [[ -n "${LR:-}" ]]; then
+    env_opts+=(--opts "train.lr=$LR")
+fi
 if [[ -n "${SAVE_STEPS:-}" ]]; then
     env_opts+=(--opts "logging.checkpointing_steps=$SAVE_STEPS")
 fi
