@@ -28,6 +28,9 @@
 #   config/eagle3/eagle3_qwen3_14b.py
 
 input_opts=()
+if [[ -n "${DMTP_SANDWICH_NORM:-}" ]]; then
+    input_opts+=(--opts "model.sandwich_norm=$DMTP_SANDWICH_NORM")
+fi
 if [[ -n "${target_cache_dir:-}" ]]; then
     input_opts+=(--opts "data.target_cache_path=${target_cache_dir}")
 fi

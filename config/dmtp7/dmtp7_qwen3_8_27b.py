@@ -19,6 +19,7 @@ model = dict(
     num_anchors=128,
     conv_kernel_size=3,
     conv_group_size=64,
+    sandwich_norm=False,
     markov_rank=256,
     markov_head_type="vanilla",
     confidence_head_alpha=1.0,
@@ -57,10 +58,13 @@ data = dict(
 )
 
 
-def finalize_cfg(cfg):
+def finalize_cfg(cfg, default_exp_name=exp_name):
     logging_cfg = dict(cfg["logging"])
     project_name = str(cfg["project_name"])
     exp_name = str(cfg["exp_name"])
+    if cfg["model"].get("sandwich_norm", False) and exp_name == default_exp_name:
+        exp_name += "_sandwich"
+        cfg["exp_name"] = exp_name
     logging_cfg["checkpoint_dir"] = os.path.join(
         BASE_CKPT_DIR,
         project_name,

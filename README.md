@@ -92,6 +92,16 @@ Run this command once per node.
 
 Its experiment directory is `/extra_panyu/exp/DeepSpec/dmtp7_qwen3_8_27b_online_4k_a512/`.
 
+Set `DMTP_SANDWICH_NORM=1` to apply a trainable RMSNorm after each attention and
+FFN output convolution, before residual addition. Both DMTP7 recipes default to
+`0` (off). Both training launchers accept the variable; an explicit
+`--opts model.sandwich_norm=false` takes precedence. Enabling it appends
+`_sandwich` to the recipe's default experiment name.
+
+```bash
+DMTP_SANDWICH_NORM=1 bash scripts/train/launch_parallel.sh --config config/dmtp7/dmtp7_qwen3_8_27b_4k.py
+```
+
 Evaluate the saved draft with `eval.py --target_name_or_path ... --draft_name_or_path ...`.
 See the [migration and validation record](./dev_record/2026-12-01-dmtp7-qwen3_8-27b.md).
 

@@ -56,6 +56,9 @@ add_string_opt() {
 add_string_opt model.target_model_name_or_path "${MODEL_PATH:-}"
 add_string_opt project_name "${OUTPUT_DIR:-}"
 add_string_opt exp_name "${EXP_NAME:-}"
+if [[ -n "${DMTP_SANDWICH_NORM:-}" ]]; then
+    env_opts+=(--opts "model.sandwich_norm=$DMTP_SANDWICH_NORM")
+fi
 if [[ -n "${LR:-}" ]]; then
     env_opts+=(--opts "train.lr=$LR")
 fi

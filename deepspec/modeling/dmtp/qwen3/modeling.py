@@ -53,6 +53,12 @@ class QwenDMTP7Layer(Qwen3DSparkDecoderLayer):
         super().__init__(config, layer_idx)
         self.attention_conv = SlotConv(config)
         self.mlp_conv = SlotConv(config)
+        if getattr(config, "sandwich_norm", False):
+            self.attention_output_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.mlp_output_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        else:
+            self.attention_output_norm = nn.Identity()
+            self.mlp_output_norm = nn.Identity()
 
     def forward(self, hidden_states, target_hidden_states, past_key_value=None, **kwargs):
         prepared, coeff = self.attention_conv.prepare(self.input_layernorm(hidden_states))
@@ -60,9 +66,11 @@ class QwenDMTP7Layer(Qwen3DSparkDecoderLayer):
             hidden_states=prepared, target_hidden_states=target_hidden_states,
             past_key_values=past_key_value, **kwargs,
         )
-        hidden_states = hidden_states + self.attention_conv.finish(attended, coeff)
+        attended = self.attention_conv.finish(attended, coeff)
+        hidden_states = hidden_states + self.attention_output_norm(attended)
         prepared, coeff = self.mlp_conv.prepare(self.post_attention_layernorm(hidden_states))
-        return hidden_states + self.mlp_conv.finish(self.mlp(prepared), coeff)
+        update = self.mlp_conv.finish(self.mlp(prepared), coeff)
+        return hidden_states + self.mlp_output_norm(update)
 
 
 class Qwen3DMTP7Model(Qwen3DSparkModel):
@@ -79,6 +87,11 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
         self.emb_norm = Qwen3RMSNorm(hidden, eps=config.rms_norm_eps)
         self.prev_proj = nn.Linear(2 * hidden, hidden, bias=False)
         self.post_init()
+        if getattr(config, "sandwich_norm", False):
+            # Initial post-norm gains from the PanGu DMTP7 SFT recipe.
+            for layer in self.layers:
+                nn.init.constant_(layer.attention_output_norm.weight, 0.04364)
+                nn.init.constant_(layer.mlp_output_norm.weight, 0.03086)
         if self.markov_head is not None:
             nn.init.zeros_(self.markov_head.markov_w2.weight)
 

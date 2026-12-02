@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,14 +12,16 @@ from deepspec.eval.dspark.evaluator import Qwen3DMTP7Evaluator
 from deepspec.modeling.dmtp import Qwen3DMTP7Model
 from deepspec.modeling.dmtp.loss import compute_dmtp7_loss
 from deepspec.modeling.dmtp.qwen3.modeling import SlotConv
-from deepspec.utils.config import load_config
+from deepspec.trainer.ckpt_manager import load_resume_draft_model
+from deepspec.utils.config import load_config, parse_opts_to_config
 
 
-def tiny_model():
+def tiny_model(**overrides):
     recipe = load_config("config/dmtp7/dmtp7_qwen3_8_27b.py")
     args = recipe.model
     args.update(target_layer_ids=[0, 1], num_draft_layers=2, num_anchors=12,
                 mask_token_id=47, conv_group_size=8, markov_rank=4)
+    args.update(overrides)
     target = Qwen3Config(hidden_size=16, intermediate_size=32, num_attention_heads=2,
                          num_key_value_heads=1, head_dim=8, num_hidden_layers=3, vocab_size=48)
     trainer = object.__new__(recipe.train.trainer_cls)
@@ -30,6 +33,64 @@ def tiny_model():
 class TestDMTP7(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(27)
+
+    def test_sandwich_norm_order_gradients_and_reload(self):
+        model, _, _ = tiny_model(sandwich_norm=True)
+        layer = model.layers[0]
+        with torch.no_grad():
+            for conv in (layer.attention_conv, layer.mlp_conv):
+                conv.delta_weight.normal_(0, 0.02)
+        hidden = torch.randn(2, 14, 16)
+        # A deterministic attention stub isolates the two residual branches.
+        def attend(hidden_states, **kwargs):
+            return hidden_states.tanh(), None
+
+        with patch.object(layer.self_attn, "forward", side_effect=attend):
+            result = layer(hidden, target_hidden_states=None)
+        prepared, coeff = layer.attention_conv.prepare(layer.input_layernorm(hidden))
+        update = layer.attention_conv.finish(prepared.tanh(), coeff)
+        middle = hidden + F.rms_norm(update, (16,), eps=model.config.rms_norm_eps) * 0.04364
+        prepared, coeff = layer.mlp_conv.prepare(layer.post_attention_layernorm(middle))
+        update = layer.mlp_conv.finish(layer.mlp(prepared), coeff)
+        expected = middle + F.rms_norm(update, (16,), eps=model.config.rms_norm_eps) * 0.03086
+        torch.testing.assert_close(result, expected)
+        result.square().mean().backward()
+        for norm in (layer.attention_output_norm, layer.mlp_output_norm):
+            self.assertGreater(norm.weight.grad.abs().sum().item(), 0)
+            with torch.no_grad():
+                norm.weight.add_(0.15)
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            loaded = Qwen3DMTP7Model.from_pretrained(directory)
+            self.assertTrue(loaded.config.sandwich_norm)
+            for name, param in model.named_parameters():
+                torch.testing.assert_close(loaded.get_parameter(name), param)
+            Path(directory, "training_state.rank0.pt").touch()
+            disabled, _, _ = tiny_model()
+            with self.assertRaisesRegex(ValueError, "sandwich_norm"):
+                load_resume_draft_model(resume_checkpoint_dir=directory, draft_model=disabled,
+                                        device="cpu", precision_dtype=torch.float32, global_rank=0)
+
+        # Checkpoints written before this feature have no flag or extra parameters.
+        del model.config.sandwich_norm
+        legacy = Qwen3DMTP7Model(model.config)
+        current, _, _ = tiny_model()
+        current.load_state_dict(legacy.state_dict(), strict=True)
+        self.assertFalse(any("output_norm" in key for key in legacy.state_dict()))
+
+    def test_sandwich_recipe_overrides(self):
+        for suffix in ("", "_4k"):
+            path = f"config/dmtp7/dmtp7_qwen3_8_27b{suffix}.py"
+            default = parse_opts_to_config([], load_config(path))
+            enabled = parse_opts_to_config(["model.sandwich_norm=1"], load_config(path))
+            self.assertEqual(enabled.exp_name, default.exp_name + "_sandwich")
+            self.assertNotEqual(enabled.logging.checkpoint_dir, default.logging.checkpoint_dir)
+            overrides = ["model.sandwich_norm=true", "exp_name=custom"]
+            self.assertEqual(parse_opts_to_config(overrides, load_config(path)).exp_name, "custom")
+            overrides.append("model.sandwich_norm=false")
+            self.assertFalse(parse_opts_to_config(overrides, load_config(path)).model.sandwich_norm)
+        with self.assertRaises(ValueError):
+            tiny_model(sandwich_norm="invalid")
 
     def test_conv_boundaries_and_gradients(self):
         conv = SlotConv(SimpleNamespace(hidden_size=4, conv_kernel_size=3,
@@ -109,7 +170,7 @@ class TestDMTP7(unittest.TestCase):
             self.assertFalse(keep.any())
 
     def test_dynamo_bf16_checkpointed_loss(self):
-        model, args, _ = tiny_model()
+        model, args, _ = tiny_model(sandwich_norm=True)
         compiled = torch.compile(model.to(torch.bfloat16), backend="eager", dynamic=True)
         ids = torch.arange(16).reshape(1, -1)
         outputs = compiled(ids, torch.randn(1, 16, 32, dtype=torch.bfloat16),
@@ -149,7 +210,12 @@ class TestDMTP7(unittest.TestCase):
 
     @torch.inference_mode()
     def test_training_blocks_match_incremental_sdpa(self):
-        model, _, _ = tiny_model()
+        for enabled in (False, True):
+            with self.subTest(sandwich_norm=enabled):
+                self.check_training_blocks_match_incremental_sdpa(enabled)
+
+    def check_training_blocks_match_incremental_sdpa(self, enabled):
+        model, _, _ = tiny_model(sandwich_norm=enabled)
         model.eval()
         # Activate the filters so this checks convolution boundaries in both layouts.
         for layer in model.layers:
