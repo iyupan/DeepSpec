@@ -86,7 +86,13 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
         self.prev_norm = Qwen3RMSNorm(hidden, eps=config.rms_norm_eps)
         self.emb_norm = Qwen3RMSNorm(hidden, eps=config.rms_norm_eps)
         self.prev_proj = nn.Linear(2 * hidden, hidden, bias=False)
+        self.slot_input_norm = (
+            Qwen3RMSNorm(hidden, eps=config.rms_norm_eps)
+            if getattr(config, "slot_input_norm", False) else nn.Identity()
+        )
         self.post_init()
+        if getattr(config, "slot_input_norm", False):
+            nn.init.constant_(self.slot_input_norm.weight, 0.002)
         if getattr(config, "sandwich_norm", False):
             # Initial post-norm gains from the PanGu DMTP7 SFT recipe.
             for layer in self.layers:
@@ -104,7 +110,8 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
         mask = self.embed_tokens.weight[self.mask_token_id].expand(
             *first.shape[:-1], self.block_size - 1, first.size(-1)
         )
-        return torch.cat((first.unsqueeze(-2), mask), dim=-2).flatten(1, 2)
+        slots = torch.cat((first.unsqueeze(-2), mask), dim=-2).flatten(1, 2)
+        return self.slot_input_norm(slots)
 
     def forward(self, input_ids, target_hidden_states, loss_mask, target_last_hidden_states):
         # Anchor zero lacks a predecessor. Exclude it from both sampling and metrics.

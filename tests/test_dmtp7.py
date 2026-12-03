@@ -85,12 +85,46 @@ class TestDMTP7(unittest.TestCase):
             enabled = parse_opts_to_config(["model.sandwich_norm=1"], load_config(path))
             self.assertEqual(enabled.exp_name, default.exp_name + "_sandwich")
             self.assertNotEqual(enabled.logging.checkpoint_dir, default.logging.checkpoint_dir)
+            slot_opt = ["model.slot_input_norm=true"]
+            slot = parse_opts_to_config(slot_opt, load_config(path))
+            self.assertEqual(slot.exp_name, default.exp_name + "_slot_input_norm")
+            both = parse_opts_to_config(slot_opt + ["model.sandwich_norm=1"], load_config(path))
+            self.assertEqual(both.exp_name, enabled.exp_name + "_slot_input_norm")
             overrides = ["model.sandwich_norm=true", "exp_name=custom"]
             self.assertEqual(parse_opts_to_config(overrides, load_config(path)).exp_name, "custom")
             overrides.append("model.sandwich_norm=false")
             self.assertFalse(parse_opts_to_config(overrides, load_config(path)).model.sandwich_norm)
         with self.assertRaises(ValueError):
             tiny_model(sandwich_norm="invalid")
+
+    def test_shared_slot_input_norm(self):
+        model, _, _ = tiny_model(slot_input_norm=True)
+        hidden = model.config.hidden_size
+        first = torch.randn(2, 3, hidden, requires_grad=True)
+        mask = model.embed_tokens.weight[model.mask_token_id].expand(2, 3, 6, hidden)
+        raw = torch.cat((first.unsqueeze(2), mask), dim=2).flatten(1, 2)
+        actual = model._slot_inputs(first)
+        expected = F.rms_norm(raw, (hidden,), eps=model.config.rms_norm_eps) * 0.002
+        torch.testing.assert_close(actual, expected)
+        actual.square().mean().backward()
+        self.assertGreater(model.slot_input_norm.weight.grad.abs().sum().item(), 0)
+        self.assertGreater(first.grad.abs().sum().item(), 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with torch.no_grad():
+                model.slot_input_norm.weight.fill_(0.007)
+            model.save_pretrained(directory)
+            loaded = Qwen3DMTP7Model.from_pretrained(directory)
+            torch.testing.assert_close(loaded._slot_inputs(first), model._slot_inputs(first))
+            Path(directory, "training_state.rank0.pt").touch()
+            disabled, _, _ = tiny_model()
+            with self.assertRaisesRegex(ValueError, "slot_input_norm"):
+                load_resume_draft_model(resume_checkpoint_dir=directory, draft_model=disabled,
+                                        device="cpu", precision_dtype=torch.float32, global_rank=0)
+        del disabled.config.slot_input_norm
+        legacy = Qwen3DMTP7Model(disabled.config)
+        legacy.load_state_dict(disabled.state_dict(), strict=True)
+        torch.testing.assert_close(legacy._slot_inputs(first), disabled._slot_inputs(first))
 
     def test_conv_boundaries_and_gradients(self):
         conv = SlotConv(SimpleNamespace(hidden_size=4, conv_kernel_size=3,
@@ -170,7 +204,7 @@ class TestDMTP7(unittest.TestCase):
             self.assertFalse(keep.any())
 
     def test_dynamo_bf16_checkpointed_loss(self):
-        model, args, _ = tiny_model(sandwich_norm=True)
+        model, args, _ = tiny_model(sandwich_norm=True, slot_input_norm=True)
         compiled = torch.compile(model.to(torch.bfloat16), backend="eager", dynamic=True)
         ids = torch.arange(16).reshape(1, -1)
         outputs = compiled(ids, torch.randn(1, 16, 32, dtype=torch.bfloat16),
@@ -210,12 +244,13 @@ class TestDMTP7(unittest.TestCase):
 
     @torch.inference_mode()
     def test_training_blocks_match_incremental_sdpa(self):
-        for enabled in (False, True):
-            with self.subTest(sandwich_norm=enabled):
-                self.check_training_blocks_match_incremental_sdpa(enabled)
+        for sandwich in (False, True):
+            for slot_norm in (False, True):
+                with self.subTest(sandwich_norm=sandwich, slot_input_norm=slot_norm):
+                    self.check_training_blocks_match_incremental_sdpa(sandwich, slot_norm)
 
-    def check_training_blocks_match_incremental_sdpa(self, enabled):
-        model, _, _ = tiny_model(sandwich_norm=enabled)
+    def check_training_blocks_match_incremental_sdpa(self, sandwich, slot_norm):
+        model, _, _ = tiny_model(sandwich_norm=sandwich, slot_input_norm=slot_norm)
         model.eval()
         # Activate the filters so this checks convolution boundaries in both layouts.
         for layer in model.layers:

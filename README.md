@@ -102,6 +102,12 @@ FFN output convolution, before residual addition. Both DMTP7 recipes default to
 DMTP_SANDWICH_NORM=1 bash scripts/train/launch_parallel.sh --config config/dmtp7/dmtp7_qwen3_8_27b_4k.py
 ```
 
+Set `DMTP_SLOT_INPUT_NORM=1` to apply one shared, trainable RMSNorm to all seven
+draft slot inputs before the first layer. Its weight starts at `0.002`. Both
+DMTP7 recipes default to off. This flag can be combined with `DMTP_SANDWICH_NORM`.
+Enabling it appends `_slot_input_norm` to the default experiment name. When
+setting `EXP_NAME` explicitly, use a separate name for each architecture.
+
 Evaluate the saved draft with `eval.py --target_name_or_path ... --draft_name_or_path ...`.
 See the [migration and validation record](./dev_record/2026-12-01-dmtp7-qwen3_8-27b.md).
 

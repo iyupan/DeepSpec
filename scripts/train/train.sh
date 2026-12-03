@@ -31,6 +31,9 @@ input_opts=()
 if [[ -n "${DMTP_SANDWICH_NORM:-}" ]]; then
     input_opts+=(--opts "model.sandwich_norm=$DMTP_SANDWICH_NORM")
 fi
+if [[ -n "${DMTP_SLOT_INPUT_NORM:-}" ]]; then
+    input_opts+=(--opts "model.slot_input_norm=$DMTP_SLOT_INPUT_NORM")
+fi
 if [[ -n "${target_cache_dir:-}" ]]; then
     input_opts+=(--opts "data.target_cache_path=${target_cache_dir}")
 fi

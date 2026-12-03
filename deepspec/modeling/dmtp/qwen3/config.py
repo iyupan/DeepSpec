@@ -7,10 +7,11 @@ def build_draft_config(target_config, model_args):
     config.loss_chunk_anchors = model_args.get("loss_chunk_anchors", 8)
     config.conv_kernel_size = model_args.conv_kernel_size
     config.conv_group_size = model_args.conv_group_size
-    sandwich_norm = model_args.get("sandwich_norm", False)
-    if not isinstance(sandwich_norm, (bool, int)) or sandwich_norm not in (0, 1):
-        raise ValueError("model.sandwich_norm must be true, false, 1 or 0")
-    config.sandwich_norm = bool(sandwich_norm)
+    for name in ("sandwich_norm", "slot_input_norm"):
+        enabled = model_args.get(name, False)
+        if not isinstance(enabled, (bool, int)) or enabled not in (0, 1):
+            raise ValueError(f"model.{name} must be true, false, 1 or 0")
+        setattr(config, name, bool(enabled))
     if any(len(weights) != config.block_size for weights in (model_args.ce_weights, model_args.tv_weights)):
         raise ValueError("DMTP7 needs one CE and TV weight per slot")
     if sum(model_args.ce_weights) <= 0 or min(*model_args.ce_weights, *model_args.tv_weights) < 0:

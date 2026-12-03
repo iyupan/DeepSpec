@@ -77,11 +77,12 @@ def load_resume_draft_model(
         dtype=precision_dtype,
         attn_implementation=str(draft_model.config._attn_implementation),
     )
-    if getattr(draft_model.config, "sandwich_norm", False) != getattr(resumed_model.config, "sandwich_norm", False):
-        raise ValueError(
-            "DMTP sandwich_norm differs from the checkpoint. Use a new EXP_NAME "
-            "for this architecture or restore the checkpoint's setting."
-        )
+    for name in ("sandwich_norm", "slot_input_norm"):
+        if getattr(draft_model.config, name, False) != getattr(resumed_model.config, name, False):
+            raise ValueError(
+                f"DMTP {name} differs from the checkpoint. Use a new EXP_NAME "
+                "for this architecture or restore the checkpoint's setting."
+            )
     resumed_model = resumed_model.to(device=device, dtype=precision_dtype)
     resumed_model.set_embedding_head_trainable(False)
     return resumed_model

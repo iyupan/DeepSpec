@@ -59,6 +59,9 @@ add_string_opt exp_name "${EXP_NAME:-}"
 if [[ -n "${DMTP_SANDWICH_NORM:-}" ]]; then
     env_opts+=(--opts "model.sandwich_norm=$DMTP_SANDWICH_NORM")
 fi
+if [[ -n "${DMTP_SLOT_INPUT_NORM:-}" ]]; then
+    env_opts+=(--opts "model.slot_input_norm=$DMTP_SLOT_INPUT_NORM")
+fi
 if [[ -n "${LR:-}" ]]; then
     env_opts+=(--opts "train.lr=$LR")
 fi
