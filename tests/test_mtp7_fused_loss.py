@@ -10,6 +10,10 @@ class TestMTP7FusedLoss(unittest.TestCase):
     def test_loss_and_gradients_at_seven_offsets(self):
         from deepspec.modeling.mtp.fused_loss import CachedTeacherProjection
 
+        # The reference projects different row counts. Compare both GEMMs in
+        # IEEE FP32 even when another test imported train.py and enabled TF32.
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+        torch.set_float32_matmul_precision("highest")
         generator = torch.Generator(device="cuda").manual_seed(11)
         head = torch.nn.Linear(24, 2051, bias=False, device="cuda").requires_grad_(False)
         teacher = torch.randn(3, 20, 24, device="cuda", generator=generator)

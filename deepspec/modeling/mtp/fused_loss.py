@@ -1,4 +1,4 @@
-"""Exact MTP vocabulary losses for short CUDA batches with a frozen LM head."""
+"""Tiled vocabulary losses for MTP7 and DFlash2 with a frozen LM head."""
 
 import torch
 import triton
@@ -55,7 +55,8 @@ def _stats(logits):
 @triton.jit
 def _tv_kernel(draft, teacher, teacher_rows, draft_max, draft_z, teacher_max, teacher_z,
                distances, signed_mass, row_mass, labels, upstream, gradient,
-               vocab: tl.constexpr, tiles: tl.constexpr, block: tl.constexpr, backward: tl.constexpr):
+               vocab: tl.constexpr, tiles: tl.constexpr, block: tl.constexpr, backward: tl.constexpr,
+               per_token: tl.constexpr = False):
     row = tl.program_id(0)
     tile = tl.program_id(1)
     col = tile * block + tl.arange(0, block)
@@ -69,9 +70,15 @@ def _tv_kernel(draft, teacher, teacher_rows, draft_max, draft_z, teacher_max, te
     sign = tl.where(diff > 0., 1., tl.where(diff < 0., -1., 0.))
     if backward:
         label = tl.load(labels + row)
-        ce_grad = (p - (col == label).to(tl.float32)) * tl.load(upstream)
+        if per_token:
+            ce_weight = tl.load(upstream + row)
+            tv_weight = tl.load(upstream + tl.num_programs(0) + row)
+        else:
+            ce_weight = tl.load(upstream)
+            tv_weight = tl.load(upstream + 1)
+        ce_grad = (p - (col == label).to(tl.float32)) * ce_weight
         # Softmax Jacobian times sign(p - q), the subgradient of L1.
-        tv_grad = 0.5 * tl.load(upstream + 1) * p * (sign - tl.load(row_mass + row))
+        tv_grad = 0.5 * tv_weight * p * (sign - tl.load(row_mass + row))
         tl.store(gradient + offset, ce_grad + tv_grad, col < vocab)
     else:
         tl.store(distances + row * tiles + tile, tl.sum(tl.abs(diff), 0))
@@ -96,9 +103,12 @@ class _VocabularyLoss(torch.autograd.Function):
         ctx.save_for_backward(draft, teacher, teacher_rows, maximum, denominator,
                               teacher_max, teacher_z, signed_mass.sum(1), labels)
         selected = draft.gather(1, labels[:, None]).squeeze(1).float()
-        ce = (maximum - selected + denominator.log()).sum()
+        ce = maximum - selected + denominator.log()
+        ctx.per_token = teacher_top1 is None
+        if ctx.per_token:
+            return torch.stack((ce, distances.sum(dim=1) * 0.5))
         matches = (top1 == teacher_top1[teacher_rows]).sum()
-        return torch.stack((ce, distances.sum() * 0.5, matches))
+        return torch.stack((ce.sum(), distances.sum() * 0.5, matches))
 
     @staticmethod
     def backward(ctx, upstream):
@@ -110,9 +120,34 @@ class _VocabularyLoss(torch.autograd.Function):
         _tv_kernel[(rows, tiles)](
             draft, teacher, teacher_rows, maximum, denominator, teacher_max, teacher_z,
             None, None, mass, labels, upstream.contiguous(), gradient, vocab, tiles, _TILE, True,
+            per_token=ctx.per_token,
             enable_fp_fusion=False,
         )
         return gradient, None, None, None, None, None, None
+
+
+class BlockTeacherProjection:
+    """Share a teacher vocabulary row across all anchor slots referring to its position."""
+
+    @torch.no_grad()
+    def __init__(self, head, teacher, positions):
+        batch, length, hidden = teacher.shape
+        offsets = torch.arange(batch, device=teacher.device) * length
+        source, self.rows = torch.unique(positions + offsets[:, None, None], return_inverse=True)
+        self.logits = head(teacher.reshape(-1, hidden)[source]).contiguous()
+        self.maximum, self.denominator, _ = _stats(self.logits)
+        self.logsum = self.maximum + self.denominator.log()
+
+    def token_losses(self, draft, rows, labels):
+        ce, tv = _VocabularyLoss.apply(
+            draft.reshape(-1, draft.size(-1)).contiguous(), self.logits,
+            rows.reshape(-1).contiguous(), labels.reshape(-1).contiguous(),
+            self.maximum, self.denominator, None,
+        )
+        return ce.view_as(labels), tv.view_as(labels)
+
+    def candidate_logits(self, rows, candidate_ids):
+        return self.logits[rows.unsqueeze(-1), candidate_ids].float()
 
 
 class CachedTeacherProjection:

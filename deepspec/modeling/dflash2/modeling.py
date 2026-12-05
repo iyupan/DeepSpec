@@ -34,6 +34,7 @@ class CandidateSelector(nn.Module):
 
 class Qwen3DFlash2Model(Qwen3DSparkModel):
     first_prediction_slot = 1
+    anchor_padding_multiple = 64
     # The convolution-wrapped pre-norm layer is shared with DMTP7.
     decoder_layer_cls = QwenDMTP7Layer
     _no_split_modules = ["QwenDMTP7Layer"]
@@ -68,6 +69,22 @@ class Qwen3DFlash2Model(Qwen3DSparkModel):
             setattr(self.config, name, getattr(requested, name))
         self.num_anchors = requested.num_anchors
 
+    def _align_target_hidden(self, target_last_hidden_states, target_pred_indices):
+        # Bound cached low-precision logits to at most 4096 prediction rows per
+        # microbatch. Long batches and other devices use checkpointed chunks.
+        if (
+            self.config.draft_tv_weight > 0
+            and target_last_hidden_states.is_cuda
+            and target_last_hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and not self.lm_head.weight.requires_grad
+            and 0 < target_pred_indices.numel() <= 4096
+            and not torch.compiler.is_compiling()
+        ):
+            from deepspec.modeling.mtp.fused_loss import BlockTeacherProjection
+
+            return BlockTeacherProjection(self.lm_head, target_last_hidden_states, target_pred_indices)
+        return super()._align_target_hidden(target_last_hidden_states, target_pred_indices)
+
     @torch.compiler.disable
     def _project_blocks(
         self,
@@ -85,25 +102,23 @@ class Qwen3DFlash2Model(Qwen3DSparkModel):
                 "Teacher final hidden states are required for DFlash2 TV supervision"
             )
         chunk_size = self.config.loss_chunk_anchors
+        cached_teacher = aligned_target_hidden is not None and not torch.is_tensor(aligned_target_hidden)
         terms = output_hidden_4d.new_zeros(4, dtype=torch.float32)
         stats = output_hidden_4d.new_zeros(4, dtype=torch.float32)
         for start in range(0, target_ids.size(1), chunk_size):
             span = slice(start, start + chunk_size)
-            teacher = (
-                None
-                if aligned_target_hidden is None
-                else aligned_target_hidden[:, span]
-            )
-            local_terms, local_stats = checkpoint(
-                chunk_loss,
-                self,
-                output_hidden_4d[:, span],
-                teacher,
-                prev_token_ids[:, span],
-                target_ids[:, span],
-                eval_mask[:, span],
-                use_reentrant=False,
-            )
+            hidden = output_hidden_4d[:, span]
+            inputs = (prev_token_ids[:, span], target_ids[:, span], eval_mask[:, span])
+            if cached_teacher:
+                local_terms, local_stats = chunk_loss(
+                    self, hidden, aligned_target_hidden, *inputs,
+                    teacher_rows=aligned_target_hidden.rows[:, span],
+                )
+            else:
+                teacher = None if aligned_target_hidden is None else aligned_target_hidden[:, span]
+                local_terms, local_stats = checkpoint(
+                    chunk_loss, self, hidden, teacher, *inputs, use_reentrant=False,
+                )
             terms = terms + local_terms
             stats = stats + local_stats
         return terms, stats

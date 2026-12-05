@@ -9,6 +9,7 @@ from transformers import DynamicCache, Qwen3Config, Qwen3_5ForCausalLM, Qwen3_5T
 from deepspec.eval import Qwen3DFlash2Evaluator
 from deepspec.modeling import Qwen3DFlash2Model
 from deepspec.modeling.dflash2.loss import chunk_loss, compute_loss, position_weights, training_candidates
+from deepspec.modeling.dspark.common import sample_anchor_positions
 from deepspec.trainer import Qwen3DFlash2Trainer
 from deepspec.utils.config import load_config
 
@@ -97,7 +98,9 @@ class TestDFlash2(unittest.TestCase):
                 (-scores.gather(-1, index[..., None]).squeeze(-1).log() * sw).sum(),
                 (0.5 * (scores - qs).abs().sum(-1) * sw).sum(),
             ))
-            terms, stats = chunk_loss(model, hidden, teacher, prev, labels, valid)
+            with patch.object(model, "compute_logits", wraps=model.compute_logits) as project:
+                terms, stats = chunk_loss(model, hidden, teacher, prev, labels, valid)
+            self.assertEqual([call.args[0].ndim for call in project.call_args_list], [2, 2])
             torch.testing.assert_close(terms, expected)
             torch.testing.assert_close(stats[0], weights.sum())
             torch.testing.assert_close(stats[3], (q.gather(-1, original).sum(-1) * valid).sum())
@@ -126,6 +129,39 @@ class TestDFlash2(unittest.TestCase):
         compute_loss((terms, stats), model.config).backward()
         self.assertGreater(model.selector.projection.weight.grad.norm().item(), 0)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cached_vocab_loss_and_gradients(self):
+        from deepspec.modeling.mtp.fused_loss import BlockTeacherProjection
+
+        # Cross a Triton tile boundary and include a partially masked block.
+        target = Qwen3Config(hidden_size=16, intermediate_size=24, num_hidden_layers=3,
+                             num_attention_heads=2, num_key_value_heads=1, head_dim=8, vocab_size=1031)
+        model = tiny_model(target, selector_tv_weight=0.5).cuda().bfloat16()
+        hidden = torch.randn(2, 2, 7, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        source = torch.randn(2, 10, 16, device="cuda", dtype=torch.bfloat16)
+        positions = torch.arange(7, device="cuda").expand(2, 2, -1)
+        cache = BlockTeacherProjection(model.lm_head, source, positions)
+        self.assertEqual(cache.logits.size(0), 14)
+        teacher = source[torch.arange(2, device="cuda")[:, None, None], positions]
+        previous = torch.randint(1031, (2, 2, 7), device="cuda")
+        labels = model.compute_logits(hidden).detach().argmax(-1)
+        labels[..., 1::2] = (labels[..., 1::2] + 11) % 1031
+        valid = torch.ones_like(labels, dtype=torch.bool)
+        valid[:, 0, -3:] = False
+        for weighting in ("dpace", "fixed_exp"):
+            model.config.position_weighting = weighting
+            for policy in ("strict", "replace"):
+                model.config.selector_miss_policy = policy
+                results = []
+                for targets, rows in ((teacher, None), (cache, cache.rows)):
+                    terms, stats = chunk_loss(model, hidden, targets, previous, labels, valid,
+                                              teacher_rows=rows)
+                    weights = terms.new_tensor([0.3, 0.8, 0.6, 0.5])
+                    grads = torch.autograd.grad(terms @ weights / stats[0], (hidden, *model.selector.parameters()))
+                    results.append((terms, stats, grads))
+                torch.testing.assert_close(results[0][:2], results[1][:2], atol=2e-5, rtol=2e-5)
+                torch.testing.assert_close(results[0][2], results[1][2], atol=1e-4, rtol=0.02)
+
     def test_fixed_decay_and_global_weight_denominator(self):
         model = tiny_model(position_weighting="fixed_exp", loss_decay_gamma=2)
         valid = torch.tensor([[[True, True, False]]])
@@ -141,6 +177,40 @@ class TestDFlash2(unittest.TestCase):
         torch.testing.assert_close(loss, torch.tensor(3.))
         loss.backward()
         torch.testing.assert_close(terms.grad, torch.tensor([1., 1., 1., 0.])/3)
+
+    def test_padding_buckets_preserve_sampled_anchors(self):
+        mask = torch.zeros(2, 145)
+        for valid_tokens, expected_width in [(0, 64), (4, 64), (66, 128), (144, 130)]:
+            mask[1, :valid_tokens] = 1
+            args = dict(seq_len=mask.size(1), loss_mask=mask, num_anchors=130, device=mask.device)
+            torch.manual_seed(42)
+            anchors, keep = sample_anchor_positions(**args)
+            torch.manual_seed(42)
+            trimmed, trimmed_keep = sample_anchor_positions(**args, padding_multiple=64)
+            self.assertEqual(trimmed.size(1), expected_width)
+            torch.testing.assert_close(trimmed, anchors[:, :expected_width])
+            torch.testing.assert_close(trimmed_keep, keep[:, :expected_width])
+            self.assertFalse(keep[:, expected_width:].any())
+
+    def test_trimmed_blocks_and_larger_chunks_preserve_loss_and_gradients(self):
+        model = tiny_model(num_anchors=70, selector_tv_weight=1.0)
+        ids = torch.randint(0, 30, (2, 20))
+        context = torch.randn(2, 20, 32)
+        last = torch.randn(2, 20, 16)
+        mask = torch.ones_like(ids)
+        mask[0] = 0
+        results = []
+        with torch.compiler.set_stance("force_eager"):
+            for padding, chunk in [(None, 8), (64, 64)]:
+                model.zero_grad(set_to_none=True)
+                model.anchor_padding_multiple = padding
+                model.config.loss_chunk_anchors = chunk
+                torch.manual_seed(42)
+                outputs = model(ids, context, mask, last)
+                compute_loss(outputs, model.config).backward()
+                gradients = [p.grad.clone() for p in model.parameters() if p.requires_grad]
+                results.append((*outputs, gradients))
+        torch.testing.assert_close(*results, atol=2e-5, rtol=1e-5)
 
     def test_trainer_slots_checkpoint_and_cached_proposal(self):
         model = tiny_model(selector_tv_weight=0.5)

@@ -41,10 +41,15 @@ def training_candidates(ids, labels, policy):
     return ids, indices, hit
 
 
-def chunk_loss(model, hidden, teacher, previous, labels, valid):
+def chunk_loss(model, hidden, teacher, previous, labels, valid, *, teacher_rows=None):
     config = model.config
-    draft_logits = model.compute_logits(hidden)
-    draft_ce = token_ce(draft_logits, labels)
+    # With a frozen head, linear on [batch, anchors, slots, hidden] can
+    # dispatch one small GEMM per anchor. Project all slot rows together.
+    draft_logits = model.compute_logits(hidden.flatten(0, -2)).unflatten(0, labels.shape)
+    if teacher_rows is not None:
+        draft_ce, token_tv = teacher.token_losses(draft_logits, teacher_rows, labels)
+    else:
+        draft_ce = token_ce(draft_logits, labels)
     weights = position_weights(draft_ce, valid, config)
 
     topk_ids = draft_logits.detach().topk(config.selector_top_k, dim=-1).indices
@@ -63,15 +68,26 @@ def chunk_loss(model, hidden, teacher, previous, labels, valid):
     candidate_mass = torch.zeros_like(draft_tv)
     if config.draft_tv_weight or config.selector_tv_weight:
         with torch.no_grad():
-            target_logits = model.compute_logits(teacher).float()
+            if teacher_rows is None:
+                target_logits = model.compute_logits(teacher.flatten(0, -2)).unflatten(0, labels.shape).float()
+                teacher_logsum = target_logits.logsumexp(-1)
+                topk_logits = target_logits.gather(-1, topk_ids)
+            else:
+                topk_logits = teacher.candidate_logits(teacher_rows, topk_ids)
+                teacher_logsum = teacher.logsum[teacher_rows]
             # Coverage always describes the original inference candidates.
-            topk_logsum = target_logits.gather(-1, topk_ids).logsumexp(-1)
-            log_mass = topk_logsum - target_logits.logsumexp(-1)
+            topk_logsum = topk_logits.logsumexp(-1)
+            log_mass = topk_logsum - teacher_logsum
             candidate_mass = (log_mass.exp() * valid).sum()
         if config.draft_tv_weight:
-            draft_tv = (total_variation(draft_logits, target_logits) * weights).sum()
+            if teacher_rows is None:
+                token_tv = total_variation(draft_logits, target_logits)
+            draft_tv = (token_tv * weights).sum()
         if config.selector_tv_weight:
-            candidate_targets = target_logits.gather(-1, candidate_ids)
+            if teacher_rows is None:
+                candidate_targets = target_logits.gather(-1, candidate_ids)
+            else:
+                candidate_targets = teacher.candidate_logits(teacher_rows, candidate_ids)
             candidate_tv = total_variation(selector_logits, candidate_targets)
             selector_tv = (candidate_tv * selector_weights).sum()
 

@@ -21,6 +21,17 @@ class Qwen3DFlash2Trainer(Qwen3DSparkTrainer):
         draft_config = build_draft_config(target_config, model_args)
         return Qwen3DFlash2Model(draft_config)
 
+    def _wrap_with_fsdp(self, model):
+        ignored = None
+        if self.args.train.sharding_strategy == "no_shard":
+            # These frozen tables are replicated already. Keep them out of
+            # the flat parameter so its gradient only covers trainable weights.
+            ignored = [
+                module for module in (model.embed_tokens, model.lm_head)
+                if not module.weight.requires_grad
+            ]
+        return super()._wrap_with_fsdp(model, ignored_modules=ignored)
+
     def run_batch(self, batch):
         outputs = self.model(
             input_ids=batch["input_ids"],

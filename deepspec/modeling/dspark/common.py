@@ -126,6 +126,7 @@ def sample_anchor_positions(
     loss_mask: torch.Tensor,
     num_anchors: int,
     device: torch.device,
+    padding_multiple: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     valid = build_anchor_candidate_mask(
         seq_len=seq_len,
@@ -135,6 +136,17 @@ def sample_anchor_positions(
     bsz = loss_mask.shape[0]
     num_candidates = valid.shape[1]
     max_n = int(num_anchors)
+    # Keep all sampled anchors. Bound the trailing padding before building any
+    # block tensors; compiled callers retain their static anchor dimension.
+    if (
+        padding_multiple is not None
+        and max_n > padding_multiple > 0
+        and valid_counts.numel()
+        and not torch.compiler.is_compiling()
+    ):
+        occupied = max(1, int(valid_counts.max().item()))
+        buckets = (occupied + padding_multiple - 1) // padding_multiple
+        max_n = min(max_n, buckets * padding_multiple)
     if num_candidates == 0:
         anchors = torch.zeros(bsz, max_n, dtype=torch.long, device=device)
         keep_mask = torch.zeros(bsz, max_n, dtype=torch.bool, device=device)

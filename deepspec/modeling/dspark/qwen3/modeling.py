@@ -200,6 +200,7 @@ class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
 
 class Qwen3DSparkModel(Qwen3PreTrainedModel):
     first_prediction_slot = 0
+    anchor_padding_multiple = None
     _no_split_modules = ["Qwen3DSparkDecoderLayer"]
     decoder_layer_cls = Qwen3DSparkDecoderLayer
 
@@ -399,6 +400,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             loss_mask=loss_mask,
             num_anchors=self.num_anchors,
             device=device,
+            padding_multiple=self.anchor_padding_multiple,
         )
         noise_embedding = create_noise_embed(
             self.embed_tokens,
@@ -426,6 +428,13 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         )
 
         return output_hidden, anchor_positions, block_keep_mask
+
+    def _align_target_hidden(self, target_last_hidden_states, target_pred_indices):
+        return torch.gather(
+            target_last_hidden_states.unsqueeze(1).expand(-1, target_pred_indices.size(1), -1, -1),
+            2,
+            target_pred_indices.unsqueeze(-1).expand(-1, -1, -1, target_last_hidden_states.size(-1)),
+        )
 
     def forward(
         self,
@@ -462,21 +471,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         aligned_target_hidden = None
         if target_last_hidden_states is not None:
             target_pred_indices = (safe_label_indices - 1).clamp(min=0)
-            aligned_target_hidden = torch.gather(
-                target_last_hidden_states.unsqueeze(1).expand(
-                    -1,
-                    anchor_positions.size(1),
-                    -1,
-                    -1,
-                ),
-                2,
-                target_pred_indices.unsqueeze(-1).expand(
-                    -1,
-                    -1,
-                    -1,
-                    target_last_hidden_states.size(-1),
-                ),
-            )
+            aligned_target_hidden = self._align_target_hidden(target_last_hidden_states, target_pred_indices)
         eval_mask = build_eval_mask(
             seq_len=seq_len,
             loss_mask=loss_mask,
