@@ -99,14 +99,16 @@ class TestDFlash2(unittest.TestCase):
                 (0.5 * (scores - qs).abs().sum(-1) * sw).sum(),
             ))
             with patch.object(model, "compute_logits", wraps=model.compute_logits) as project:
-                terms, stats = chunk_loss(model, hidden, teacher, prev, labels, valid)
+                outputs = chunk_loss(model, hidden, teacher, prev, labels, valid)
+                terms, stats, slot_stats = outputs
             self.assertEqual([call.args[0].ndim for call in project.call_args_list], [2, 2])
             torch.testing.assert_close(terms, expected)
             torch.testing.assert_close(stats[0], weights.sum())
             torch.testing.assert_close(stats[3], (q.gather(-1, original).sum(-1) * valid).sum())
             weighted_l1 = ((p - q).abs().sum(-1) * weights).sum()
             expected_loss = (0.1 * expected[0] + 0.9 * weighted_l1 + expected[2] + expected[3]) / weights.sum()
-            torch.testing.assert_close(compute_loss((terms, stats), model.config), expected_loss)
+            self.assertFalse(slot_stats.requires_grad)
+            torch.testing.assert_close(compute_loss(outputs, model.config), expected_loss)
         self.assertFalse(position_weights(-py.log(), valid, model.config).requires_grad)
 
     def test_all_misses_empty_masks_and_tv_switch(self):
@@ -115,10 +117,11 @@ class TestDFlash2(unittest.TestCase):
         labels = model.compute_logits(hidden).detach().argmin(-1)
         for active in (True, False):
             valid = torch.full_like(labels, active, dtype=torch.bool)
-            terms, stats = chunk_loss(model, hidden, None, labels, labels, valid)
+            outputs = chunk_loss(model, hidden, None, labels, labels, valid)
+            terms, stats, _ = outputs
             self.assertEqual(terms[1:].tolist(), [0, 0, 0])
             self.assertEqual(stats[1].item(), 0)
-            loss = compute_loss((terms, stats), model.config)
+            loss = compute_loss(outputs, model.config)
             loss.backward()
             self.assertEqual(model.selector.projection.weight.grad.abs().max().item(), 0)
             self.assertEqual(hidden.grad.norm().item() > 0, active)
@@ -127,8 +130,8 @@ class TestDFlash2(unittest.TestCase):
         model.config.selector_tv_weight = 1
         model.config.selector_ce_weight = 0
         model.config.selector_miss_policy = "replace"
-        terms, stats = chunk_loss(model, hidden, torch.randn_like(hidden), labels, labels, ~valid)
-        compute_loss((terms, stats), model.config).backward()
+        outputs = chunk_loss(model, hidden, torch.randn_like(hidden), labels, labels, ~valid)
+        compute_loss(outputs, model.config).backward()
         self.assertGreater(model.selector.projection.weight.grad.norm().item(), 0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -156,13 +159,13 @@ class TestDFlash2(unittest.TestCase):
                 model.config.selector_miss_policy = policy
                 results = []
                 for targets, rows in ((teacher, None), (cache, cache.rows)):
-                    terms, stats = chunk_loss(model, hidden, targets, previous, labels, valid,
-                                              teacher_rows=rows)
+                    terms, stats, slots = chunk_loss(model, hidden, targets, previous, labels, valid,
+                                                     teacher_rows=rows)
                     weights = terms.new_tensor([0.3, 0.8, 0.6, 0.5])
                     grads = torch.autograd.grad(terms @ weights / stats[0], (hidden, *model.selector.parameters()))
-                    results.append((terms, stats, grads))
-                torch.testing.assert_close(results[0][:2], results[1][:2], atol=2e-5, rtol=2e-5)
-                torch.testing.assert_close(results[0][2], results[1][2], atol=1e-4, rtol=0.02)
+                    results.append((terms, stats, slots, grads))
+                torch.testing.assert_close(results[0][:3], results[1][:3], atol=2e-5, rtol=2e-5)
+                torch.testing.assert_close(results[0][3], results[1][3], atol=1e-4, rtol=0.02)
 
     def test_fixed_decay_and_global_weight_denominator(self):
         model = tiny_model(position_weighting="fixed_exp", loss_decay_gamma=2)
@@ -176,7 +179,7 @@ class TestDFlash2(unittest.TestCase):
         with patch("torch.distributed.is_initialized", return_value=True), \
              patch("torch.distributed.get_world_size", return_value=2), \
              patch("torch.distributed.all_reduce", side_effect=lambda weight: weight.add_(4)):
-            loss = compute_loss((terms, stats), model.config)
+            loss = compute_loss((terms, stats, torch.zeros(3, 7)), model.config)
         torch.testing.assert_close(loss, torch.tensor(10.4 / 3))
         loss.backward()
         torch.testing.assert_close(terms.grad, torch.tensor([0.1, 1.8, 1., 0.]) / 3)

@@ -1,10 +1,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 
+from deepspec.modeling.dflash2.loss import chunk_loss, compute_loss
 from deepspec.modeling.dmtp.loss import compute_dmtp7_loss
 from deepspec.modeling.dspark.common import DSparkForwardOutput
 from deepspec.modeling.dspark.loss import compute_dspark_loss
@@ -18,7 +20,7 @@ class TestDraftMetrics(unittest.TestCase):
             dist.init_process_group("gloo", init_method=Path(temp, "init").as_uri(),
                                     rank=0, world_size=1)
             try:
-                for name in ("dspark", "dmtp7", "mtp7"):
+                for name in ("dspark", "dmtp7", "mtp7", "dflash2"):
                     with self.subTest(name=name):
                         metrics.reset()
                         self.check_slots(name)
@@ -53,6 +55,15 @@ class TestDraftMetrics(unittest.TestCase):
                 )
                 compute_dspark_loss(outputs=outputs, loss_decay_gamma=4.0,
                                     ce_loss_alpha=0.1, l1_loss_alpha=0.9, confidence_head_alpha=0.)
+            elif name == "dflash2":
+                config = SimpleNamespace(
+                    draft_ce_weight=0.1, draft_tv_weight=1.8, selector_ce_weight=1., selector_tv_weight=0.,
+                    position_weighting="dpace", dpace_alpha=0.5, selector_miss_policy="strict", selector_top_k=1,
+                )
+                model = SimpleNamespace(config=config, compute_logits=torch.nn.Identity(),
+                                        selector=lambda logits, hidden, prev, ids: logits.gather(-1, ids))
+                labels = torch.zeros_like(mask, dtype=torch.long)
+                compute_loss(chunk_loss(model, draft, teacher, labels, labels, mask), config)
             else:
                 sums = torch.stack((ce_sum, distance, count))
                 if name == "dmtp7":

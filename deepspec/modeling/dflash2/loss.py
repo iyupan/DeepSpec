@@ -108,11 +108,16 @@ def chunk_loss(model, hidden, teacher, previous, labels, valid, *, teacher_rows=
             candidate_mass,
         )
     )
-    return terms, stats
+    with torch.no_grad():
+        counts = valid.sum(dim=(0, 1), dtype=torch.float32)
+        ce_sums = (draft_ce * valid).sum(dim=(0, 1))
+        tv_sums = (token_tv * valid).sum(dim=(0, 1)) if config.draft_tv_weight else torch.zeros_like(counts)
+        slot_stats = torch.stack((counts, ce_sums, tv_sums))
+    return terms, stats, slot_stats
 
 
 def compute_loss(outputs, config):
-    terms, stats = outputs
+    terms, stats, slot_stats = outputs
     local_weight, topk_hits, valid_count, candidate_mass = stats.unbind()
     global_weight = local_weight.detach().clone()
     world_size = 1
@@ -123,6 +128,12 @@ def compute_loss(outputs, config):
     numerator = (factors * terms).sum()
     for key, term in zip(LOSS_WEIGHTS, terms):
         add_metric(key.removesuffix("_weight"), term, den=local_weight)
+    # Shared draft metrics index CE by prediction step and TV/acceptance from zero.
+    for slot, (count, ce, tv) in enumerate(slot_stats.T):
+        add_metric(f"ce@{slot + 1}", ce, den=count)
+        if config.draft_tv_weight:
+            add_metric(f"tv_loss@{slot}", tv, den=count)
+            add_metric(f"accept_rate@{slot}", count - tv, den=count)
     add_metric("topk_recall", topk_hits, den=valid_count)
     if config.draft_tv_weight or config.selector_tv_weight:
         add_metric("topk_teacher_mass", candidate_mass, den=valid_count)

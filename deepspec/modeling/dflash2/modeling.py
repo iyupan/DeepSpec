@@ -105,23 +105,25 @@ class Qwen3DFlash2Model(Qwen3DSparkModel):
         cached_teacher = aligned_target_hidden is not None and not torch.is_tensor(aligned_target_hidden)
         terms = output_hidden_4d.new_zeros(4, dtype=torch.float32)
         stats = output_hidden_4d.new_zeros(4, dtype=torch.float32)
+        slot_stats = stats.new_zeros((3, target_ids.size(-1)))
         for start in range(0, target_ids.size(1), chunk_size):
             span = slice(start, start + chunk_size)
             hidden = output_hidden_4d[:, span]
             inputs = (prev_token_ids[:, span], target_ids[:, span], eval_mask[:, span])
             if cached_teacher:
-                local_terms, local_stats = chunk_loss(
+                local_terms, local_stats, local_slots = chunk_loss(
                     self, hidden, aligned_target_hidden, *inputs,
                     teacher_rows=aligned_target_hidden.rows[:, span],
                 )
             else:
                 teacher = None if aligned_target_hidden is None else aligned_target_hidden[:, span]
-                local_terms, local_stats = checkpoint(
+                local_terms, local_stats, local_slots = checkpoint(
                     chunk_loss, self, hidden, teacher, *inputs, use_reentrant=False,
                 )
             terms = terms + local_terms
             stats = stats + local_stats
-        return terms, stats
+            slot_stats = slot_stats + local_slots
+        return terms, stats, slot_stats
 
     def sample_draft_token_step(
         self, base_logits, *, prev_token_ids, temperature=0.0, hidden_states=None
