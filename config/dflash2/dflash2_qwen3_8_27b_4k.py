@@ -25,11 +25,11 @@ model = dict(
     selector_rank=256,
     top_k=16,
     selector_miss_policy="replace",
-    position_weighting="dpace",
+    position_weighting="fixed_exp",
     dpace_alpha=0.5,
     loss_decay_gamma=4.0,
-    draft_ce_weight=1.0,
-    draft_tv_weight=1.0,
+    draft_ce_weight=0.1,
+    draft_tv_weight=1.8,  # 1.8 * TV equals DSpark's 0.9 * L1.
     selector_ce_weight=1.0,
     selector_tv_weight=0.0,
 )

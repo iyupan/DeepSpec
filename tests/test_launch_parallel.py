@@ -43,7 +43,7 @@ class TestLaunchParallel(unittest.TestCase):
             "MODEL_PATH": "/models/a'b with spaces", "DFLASH2_TOP_K": "8",
             "DFLASH2_SELECTOR_MISS_POLICY": "strict", "DFLASH2_SELECTOR_TV_WEIGHT": "0.25",
             "DFLASH2_DRAFT_CE_WEIGHT": "0.75", "DFLASH2_DRAFT_TV_WEIGHT": "0.4",
-            "DFLASH2_SELECTOR_CE_WEIGHT": "0.5", "DFLASH2_POSITION_WEIGHTING": "fixed_exp",
+            "DFLASH2_SELECTOR_CE_WEIGHT": "0.5", "DFLASH2_POSITION_WEIGHTING": "dpace",
             "DFLASH2_DPACE_ALPHA": "0.8", "DFLASH2_LOSS_DECAY_GAMMA": "2",
             "DEEPSPEC_OPT__MODEL__TARGET_LAYER_IDS": "[1, 3, 5]",
             "DEEPSPEC_OPT__TRAIN__TORCH_COMPILE": "true", "DEEPSPEC_OPT__SEED": "77",
@@ -58,7 +58,7 @@ class TestLaunchParallel(unittest.TestCase):
                 self.assertEqual(cfg.model.selector_miss_policy, "strict")
                 self.assertEqual(cfg.model.selector_tv_weight, 0.25)
                 self.assertEqual((cfg.model.draft_ce_weight, cfg.model.draft_tv_weight), (0.75, 0.4))
-                self.assertEqual((cfg.model.selector_ce_weight, cfg.model.position_weighting), (0.5, "fixed_exp"))
+                self.assertEqual((cfg.model.selector_ce_weight, cfg.model.position_weighting), (0.5, "dpace"))
                 self.assertEqual(cfg.model.loss_decay_gamma, 2)
                 self.assertIn("model.dpace_alpha=0.8", cfg._origin_opts)
                 self.assertEqual(cfg.model.target_layer_ids, [1, 3, 5])
@@ -79,6 +79,7 @@ class TestLaunchParallel(unittest.TestCase):
         env = {"CONFIG_PATH": RECIPE, "TOP_K": "3", "LOSS_DECAY_GAMMA": "99"}
         cfg = self.launch("launch_parallel.sh", env)
         self.assertEqual((cfg.model.top_k, cfg.model.loss_decay_gamma), (16, 4.0))
+        self.assertEqual(cfg.model.position_weighting, "fixed_exp")
         self.assertEqual(cfg._origin_opts, [])
         env.update(DFLASH2_TOP_K="7", DFLASH2_LOSS_DECAY_GAMMA="55")
         cfg = self.launch("launch_parallel.sh", env, "--config", "config/dspark/dspark_qwen3_8_27b_4k.py")

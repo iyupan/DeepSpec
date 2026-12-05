@@ -175,7 +175,9 @@ trainer. Existing jobs using the old short names should add the `DFLASH2_`
 prefix. The supported names are `DFLASH2_DRAFT_CE_WEIGHT`,
 `DFLASH2_DRAFT_TV_WEIGHT`, `DFLASH2_SELECTOR_CE_WEIGHT`, `DFLASH2_SELECTOR_TV_WEIGHT`,
 `DFLASH2_POSITION_WEIGHTING`, `DFLASH2_DPACE_ALPHA`, `DFLASH2_LOSS_DECAY_GAMMA`,
-`DFLASH2_SELECTOR_MISS_POLICY`, and `DFLASH2_TOP_K`. This example launches the 27B recipe
+`DFLASH2_SELECTOR_MISS_POLICY`, and `DFLASH2_TOP_K`. The 4K recipe weights full-vocabulary
+draft CE by 0.1 and standard TV by 1.8, equivalent to DSpark's 0.1 CE + 0.9 L1.
+This example launches the 27B recipe
 using only environment variables.
 
 ```bash

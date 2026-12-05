@@ -69,7 +69,7 @@ class TestDFlash2(unittest.TestCase):
         torch.testing.assert_close(result.output_ids, greedy)
 
     def test_candidates_tv_and_shared_dpace(self):
-        model = tiny_model(selector_tv_weight=1)
+        model = tiny_model(selector_tv_weight=1, position_weighting="dpace")
         hidden = torch.randn(1, 1, 3, 16, requires_grad=True)
         teacher = torch.randn_like(hidden)
         prev = torch.tensor([[[1, 2, 3]]])
@@ -104,7 +104,9 @@ class TestDFlash2(unittest.TestCase):
             torch.testing.assert_close(terms, expected)
             torch.testing.assert_close(stats[0], weights.sum())
             torch.testing.assert_close(stats[3], (q.gather(-1, original).sum(-1) * valid).sum())
-            torch.testing.assert_close(compute_loss((terms, stats), model.config), expected.sum()/weights.sum())
+            weighted_l1 = ((p - q).abs().sum(-1) * weights).sum()
+            expected_loss = (0.1 * expected[0] + 0.9 * weighted_l1 + expected[2] + expected[3]) / weights.sum()
+            torch.testing.assert_close(compute_loss((terms, stats), model.config), expected_loss)
         self.assertFalse(position_weights(-py.log(), valid, model.config).requires_grad)
 
     def test_all_misses_empty_masks_and_tv_switch(self):
@@ -164,6 +166,7 @@ class TestDFlash2(unittest.TestCase):
 
     def test_fixed_decay_and_global_weight_denominator(self):
         model = tiny_model(position_weighting="fixed_exp", loss_decay_gamma=2)
+        self.assertEqual(model.config.draft_tv_weight, 1.8)
         valid = torch.tensor([[[True, True, False]]])
         actual = position_weights(torch.zeros_like(valid).float(), valid, model.config)
         expected = torch.exp(-torch.arange(3).float()/2) * valid
@@ -174,9 +177,9 @@ class TestDFlash2(unittest.TestCase):
              patch("torch.distributed.get_world_size", return_value=2), \
              patch("torch.distributed.all_reduce", side_effect=lambda weight: weight.add_(4)):
             loss = compute_loss((terms, stats), model.config)
-        torch.testing.assert_close(loss, torch.tensor(3.))
+        torch.testing.assert_close(loss, torch.tensor(10.4 / 3))
         loss.backward()
-        torch.testing.assert_close(terms.grad, torch.tensor([1., 1., 1., 0.])/3)
+        torch.testing.assert_close(terms.grad, torch.tensor([0.1, 1.8, 1., 0.]) / 3)
 
     def test_padding_buckets_preserve_sampled_anchors(self):
         mask = torch.zeros(2, 145)
