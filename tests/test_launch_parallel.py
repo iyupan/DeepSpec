@@ -1,0 +1,86 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from train import parse_args
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RECIPE = "config/dflash2/dflash2_qwen3_8_27b_4k.py"
+BASH = shutil.which("bash") or shutil.which("bash", path=r"C:\Program Files\Git\bin")
+
+
+@unittest.skipUnless(BASH, "requires Bash")
+class TestLaunchParallel(unittest.TestCase):
+    def launch(self, script, env, *args):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts/train"
+            scripts.mkdir(parents=True)
+            for name in {"launch_parallel.sh", script}:
+                shutil.copy2(ROOT / "scripts/train" / name, scripts / name)
+            # Capture the exact argv passed across the real Bash exec boundary.
+            python = root / ".venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"#!/usr/bin/env bash\nprintf '%s\\0' \"$@\"\n")
+            python.chmod(0o755)
+            clean_env = {k: v for k, v in os.environ.items() if k.upper() in
+                         {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME"}}
+            run = subprocess.run([BASH, "scripts/train/" + script, *args], cwd=root,
+                                 env={**clean_env, **env}, check=True, capture_output=True)
+        argv = run.stdout.decode().split("\0")[:-1]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {**clean_env, **env}, clear=True):
+            return parse_args()
+
+    def test_recipe_and_overrides_without_cli(self):
+        env = {
+            "CONFIG_PATH": RECIPE,
+            "MODEL_PATH": "/models/a'b with spaces", "DFLASH2_TOP_K": "8",
+            "DFLASH2_SELECTOR_MISS_POLICY": "strict", "DFLASH2_SELECTOR_TV_WEIGHT": "0.25",
+            "DFLASH2_DRAFT_CE_WEIGHT": "0.75", "DFLASH2_DRAFT_TV_WEIGHT": "0.4",
+            "DFLASH2_SELECTOR_CE_WEIGHT": "0.5", "DFLASH2_POSITION_WEIGHTING": "fixed_exp",
+            "DFLASH2_DPACE_ALPHA": "0.8", "DFLASH2_LOSS_DECAY_GAMMA": "2",
+            "DEEPSPEC_OPT__MODEL__TARGET_LAYER_IDS": "[1, 3, 5]",
+            "DEEPSPEC_OPT__TRAIN__TORCH_COMPILE": "true", "DEEPSPEC_OPT__SEED": "77",
+            "DEEPSPEC_OPT__DATA__TRAIN_DATA_PATH": "'/data/path with spaces/x=y.jsonl'",
+            "TRAIN_OPTS": "model.dpace_alpha=0.6\nlogging.logging_steps=2",
+        }
+        for script in ("launch_parallel.sh", "launch_dflash2_qwen3_8_27b_4k.sh"):
+            with self.subTest(script=script):
+                cfg = self.launch(script, env)
+                self.assertEqual(cfg.model.top_k, 8)
+                self.assertEqual(cfg.model.target_model_name_or_path, env["MODEL_PATH"])
+                self.assertEqual(cfg.model.selector_miss_policy, "strict")
+                self.assertEqual(cfg.model.selector_tv_weight, 0.25)
+                self.assertEqual((cfg.model.draft_ce_weight, cfg.model.draft_tv_weight), (0.75, 0.4))
+                self.assertEqual((cfg.model.selector_ce_weight, cfg.model.position_weighting), (0.5, "fixed_exp"))
+                self.assertEqual(cfg.model.loss_decay_gamma, 2)
+                self.assertIn("model.dpace_alpha=0.8", cfg._origin_opts)
+                self.assertEqual(cfg.model.target_layer_ids, [1, 3, 5])
+                self.assertIs(cfg.train.torch_compile, True)
+                self.assertEqual(cfg.data.train_data_path, "/data/path with spaces/x=y.jsonl")
+                self.assertEqual((cfg.seed, cfg.model.dpace_alpha, cfg.logging.logging_steps), (77, 0.6, 2))
+
+    def test_override_order_and_existing_key_validation(self):
+        env = {"config_path": "unused.py", "DFLASH2_TOP_K": "8", "DEEPSPEC_OPT__MODEL__TOP_K": "12",
+               "TRAIN_OPTS": "model.top_k=14"}
+        cfg = self.launch("launch_parallel.sh", env, "--config", RECIPE, "--opts", "model.top_k=15")
+        self.assertEqual(cfg.model.top_k, 15)
+        self.assertEqual(cfg._origin_opts, ["model.top_k=8", "model.top_k=12", "model.top_k=14", "model.top_k=15"])
+        with self.assertRaisesRegex(KeyError, "model.unknown"):
+            self.launch("launch_parallel.sh", {"config_path": RECIPE, "DEEPSPEC_OPT__MODEL__UNKNOWN": "1"})
+
+    def test_dflash2_aliases_are_scoped_to_selected_recipe(self):
+        env = {"CONFIG_PATH": RECIPE, "TOP_K": "3", "LOSS_DECAY_GAMMA": "99"}
+        cfg = self.launch("launch_parallel.sh", env)
+        self.assertEqual((cfg.model.top_k, cfg.model.loss_decay_gamma), (16, 4.0))
+        self.assertEqual(cfg._origin_opts, [])
+        env.update(DFLASH2_TOP_K="7", DFLASH2_LOSS_DECAY_GAMMA="55")
+        cfg = self.launch("launch_parallel.sh", env, "--config", "config/dspark/dspark_qwen3_8_27b_4k.py")
+        self.assertEqual(cfg._origin_opts, [])
+        self.assertNotIn("top_k", cfg.model)

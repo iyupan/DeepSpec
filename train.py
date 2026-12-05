@@ -22,9 +22,13 @@ def parse_args():
     parser.add_argument("--config", required=True)
     parser.add_argument("--opts", action="append", default=[])
     args = parser.parse_args()
-    config = parse_opts_to_config(args.opts, load_config(args.config))
+    config = load_config(args.config)
+    aliases = getattr(config.train.trainer_cls, "environment_options", {})
+    recipe_opts = [f"{key}={os.environ[name]}" for name, key in aliases.items() if os.environ.get(name)]
+    opts = recipe_opts + args.opts
+    config = parse_opts_to_config(opts, config)
     config._origin_config_path = os.path.abspath(args.config)
-    config._origin_opts = list(args.opts)
+    config._origin_opts = opts
     return config
 
 

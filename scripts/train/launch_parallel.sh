@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Run once per node. For multiple nodes set HOST_NUM, NODE_RANK and MASTER_ADDR.
 # HOST_GPU_NUM defaults to 8; an existing CUDA_VISIBLE_DEVICES takes precedence.
-# Select a training recipe with --config or the config_path environment variable.
+# Select a recipe with --config, CONFIG_PATH or config_path.
+# DEEPSPEC_OPT__MODEL__NUM_ANCHORS=128 is equivalent to --opts model.num_anchors=128.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
-if [[ -n "${config_path:-}" ]]; then
-    set -- --config "$config_path" "$@"
+recipe_path=${CONFIG_PATH:-${config_path:-}}
+if [[ -n "$recipe_path" ]]; then
+    set -- --config "$recipe_path" "$@"
 elif (( $# == 0 )); then
-    echo "Set config_path or pass --config PATH [--opts KEY=VALUE ...]" >&2
+    echo "Set CONFIG_PATH or pass --config PATH [--opts KEY=VALUE ...]" >&2
     exit 2
 fi
 
@@ -71,6 +73,20 @@ fi
 if [[ -n "${MAX_TRAIN_STEPS:-}" ]]; then
     env_opts+=(--opts "train.max_train_steps=$MAX_TRAIN_STEPS")
 fi
+
+# Forward each value as one argv entry. train.py owns YAML parsing and key validation.
+for env_key in "${!DEEPSPEC_OPT__@}"; do
+    key=${env_key#DEEPSPEC_OPT__}
+    key=${key,,}
+    env_opts+=(--opts "${key//__/.}=${!env_key}")
+done
+
+# Accept literal --opts arguments (one per line), including case-sensitive keys.
+while IFS= read -r opt; do
+    if [[ -n "$opt" ]]; then
+        env_opts+=(--opts "$opt")
+    fi
+done <<< "${TRAIN_OPTS:-}"
 
 # Explicit command-line overrides take precedence over the job environment.
 exec .venv/bin/python train.py "${env_opts[@]}" "$@"

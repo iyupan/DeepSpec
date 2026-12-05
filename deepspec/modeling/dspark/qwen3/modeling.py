@@ -199,6 +199,7 @@ class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
 
 
 class Qwen3DSparkModel(Qwen3PreTrainedModel):
+    first_prediction_slot = 0
     _no_split_modules = ["Qwen3DSparkDecoderLayer"]
     decoder_layer_cls = Qwen3DSparkDecoderLayer
 
@@ -440,8 +441,10 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         )
         num_blocks = anchor_positions.size(1)
         output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
+        output_hidden_4d = output_hidden_4d[:, :, self.first_prediction_slot:]
+        num_predictions = output_hidden_4d.size(2)
 
-        label_offsets = torch.arange(1, self.block_size + 1, device=device).view(
+        label_offsets = torch.arange(1, num_predictions + 1, device=device).view(
             1, 1, -1
         )
         label_indices = anchor_positions.unsqueeze(-1) + label_offsets
@@ -495,7 +498,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             loss_mask=loss_mask,
             eval_mask=eval_mask,
             block_keep_mask=block_keep_mask,
-            block_size=self.block_size,
+            block_size=num_predictions,
             num_anchors=self.num_anchors,
         )
 

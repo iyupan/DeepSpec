@@ -21,6 +21,7 @@ from deepspec.eval.dspark.draft_ops import (
 )
 from deepspec.modeling.dspark.common import extract_context_feature
 from deepspec.modeling.dmtp import Qwen3DMTP7Model
+from deepspec.modeling.dflash2 import Qwen3DFlash2Model
 from deepspec.modeling.dspark.gemma4 import Gemma4DSparkModel
 from deepspec.modeling.dspark.qwen3 import Qwen3DSparkModel
 from deepspec.utils import jsonable
@@ -108,7 +109,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
     ) -> DraftProposal:
         model = self.draft_model
         draft_input_ids = torch.full(
-            (output_ids.size(0), self.max_proposal_tokens),
+            (output_ids.size(0), model.block_size),
             int(model.mask_token_id),
             dtype=torch.long,
             device=output_ids.device,
@@ -130,7 +131,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
         return forward_dspark_draft_block(
             self.draft_model, draft_input_ids=draft_input_ids, position_ids=position_ids,
             past_key_values_draft=context.past_key_values_draft, target_hidden_states=context.target_hidden_states,
-            start=start, block_size=self.max_proposal_tokens,
+            start=start, block_size=self.draft_model.block_size,
         )
 
     def _update(
@@ -225,6 +226,18 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
 
 class Gemma4DSparkEvaluator(Qwen3DSparkEvaluator):
     draft_model_cls = Gemma4DSparkModel
+
+
+class Qwen3DFlash2Evaluator(Qwen3DSparkEvaluator):
+    draft_model_cls = Qwen3DFlash2Model
+
+    @property
+    def max_proposal_tokens(self):
+        return self.draft_model.block_size - self.draft_model.first_prediction_slot
+
+    def _block_hidden(self, context, output_ids, draft_input_ids, position_ids, start):
+        hidden = super()._block_hidden(context, output_ids, draft_input_ids, position_ids, start)
+        return hidden[:, self.draft_model.first_prediction_slot:]
 
 
 class Qwen3DMTP7Evaluator(Qwen3DSparkEvaluator):

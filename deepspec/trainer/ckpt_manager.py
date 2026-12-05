@@ -83,6 +83,8 @@ def load_resume_draft_model(
                 f"DMTP {name} differs from the checkpoint. Use a new EXP_NAME "
                 "for this architecture or restore the checkpoint's setting."
             )
+    if hasattr(resumed_model, "apply_resume_config"):
+        resumed_model.apply_resume_config(draft_model.config)
     resumed_model = resumed_model.to(device=device, dtype=precision_dtype)
     resumed_model.set_embedding_head_trainable(False)
     return resumed_model

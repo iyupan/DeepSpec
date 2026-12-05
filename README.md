@@ -160,6 +160,32 @@ On resume, the optimizer and scheduler restore the learning rate from the checkp
 Unset overrides use the recipe defaults. Explicit command-line options take
 precedence over environment values.
 
+`launch_parallel.sh` also accepts `CONFIG_PATH` and individual recipe overrides
+as `DEEPSPEC_OPT__<SECTION>__<FIELD>`. Use double underscores for dots in
+the config path and YAML syntax for the value. For example,
+`DEEPSPEC_OPT__TRAIN__TORCH_COMPILE=false` sets `train.torch_compile`,
+and `DEEPSPEC_OPT__SEED=42` overrides the top-level seed. Field-specific
+variables take precedence over short aliases such as `LR` and `DFLASH2_TOP_K`.
+`TRAIN_OPTS` accepts one literal `key=value` override per line, including
+case-sensitive keys. It takes precedence over field-specific variables.
+Command-line arguments have highest priority.
+
+Both launchers apply the following aliases only to recipes using the DFlash2
+trainer. Existing jobs using the old short names should add the `DFLASH2_`
+prefix. The supported names are `DFLASH2_DRAFT_CE_WEIGHT`,
+`DFLASH2_DRAFT_TV_WEIGHT`, `DFLASH2_SELECTOR_CE_WEIGHT`, `DFLASH2_SELECTOR_TV_WEIGHT`,
+`DFLASH2_POSITION_WEIGHTING`, `DFLASH2_DPACE_ALPHA`, `DFLASH2_LOSS_DECAY_GAMMA`,
+`DFLASH2_SELECTOR_MISS_POLICY`, and `DFLASH2_TOP_K`. This example launches the 27B recipe
+using only environment variables.
+
+```bash
+export CONFIG_PATH=config/dflash2/dflash2_qwen3_8_27b_4k.py
+export DFLASH2_POSITION_WEIGHTING=dpace DFLASH2_SELECTOR_TV_WEIGHT=0.5 DFLASH2_SELECTOR_MISS_POLICY=strict DFLASH2_TOP_K=16
+export DEEPSPEC_OPT__MODEL__TARGET_LAYER_IDS='[1, 16, 31, 46, 61]'
+export DEEPSPEC_OPT__TRAIN__GLOBAL_BATCH_SIZE=512
+bash scripts/train/launch_parallel.sh
+```
+
 For multi-node training, run it once on each node. Set `HOST_NUM` to the number
 of nodes, `NODE_RANK` to each node's zero-based index, and `MASTER_ADDR` to
 node 0's reachable address. All nodes use the same `MASTER_PORT` (default 6000)
