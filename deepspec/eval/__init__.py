@@ -1,5 +1,5 @@
 from .base_evaluator import BaseEvaluator, DraftProposal, VerificationResult
-from .dspark import Gemma4DSparkEvaluator, Qwen3DSparkEvaluator
+from .dspark import Gemma4DSparkEvaluator, Qwen3DFlash2Evaluator, Qwen3DSparkEvaluator
 from .eagle3 import Gemma4Eagle3Evaluator, Qwen3Eagle3Evaluator
 
 __all__ = [
@@ -9,5 +9,6 @@ __all__ = [
     "Gemma4DSparkEvaluator",
     "Qwen3Eagle3Evaluator",
     "Qwen3DSparkEvaluator",
+    "Qwen3DFlash2Evaluator",
     "VerificationResult",
 ]

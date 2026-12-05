@@ -6,10 +6,10 @@ from unittest.mock import patch
 import torch
 from transformers import DynamicCache, Qwen3Config, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
-from deepspec.eval.dspark.evaluator import Qwen3DFlash2Evaluator
-from deepspec.modeling.dflash2 import Qwen3DFlash2Model
+from deepspec.eval import Qwen3DFlash2Evaluator
+from deepspec.modeling import Qwen3DFlash2Model
 from deepspec.modeling.dflash2.loss import chunk_loss, compute_loss, position_weights, training_candidates
-from deepspec.trainer.dflash2_trainer import Qwen3DFlash2Trainer
+from deepspec.trainer import Qwen3DFlash2Trainer
 from deepspec.utils.config import load_config
 
 

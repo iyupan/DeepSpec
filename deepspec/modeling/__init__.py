@@ -1,3 +1,4 @@
+from .dflash2 import Qwen3DFlash2Model
 from .dmtp import Qwen3DMTP7Model
 from .dspark import (
     DSparkForwardOutput,
@@ -12,5 +13,6 @@ __all__ = [
     "Gemma4DSparkModel",
     "Qwen3Eagle3Model",
     "Qwen3DSparkModel",
+    "Qwen3DFlash2Model",
     "Qwen3DMTP7Model",
 ]
