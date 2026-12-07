@@ -1,0 +1,208 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+from safetensors import safe_open
+from transformers import Qwen3Config
+
+from deepspec.modeling.dflash2.config import build_draft_config
+from deepspec.modeling.dflash2.loss import compute_loss
+from deepspec.modeling.dflash2.modeling import Qwen3DFlash2Model
+from deepspec.modeling.dmtp_residual.config import build_draft_config as build_dmtp_config
+from deepspec.modeling.dmtp_residual.export import export_checkpoint
+from deepspec.modeling.dmtp_residual.modeling import QwenDMTPResidualModel
+from deepspec.modeling.dspark.common import create_dspark_attention_mask, sample_anchor_positions
+from deepspec.utils.config import load_config
+
+
+def tiny_config():
+    opts = load_config("config/dmtp/dmtp_qwen3_8_27b_4k.py").model
+    opts.update(target_layer_ids=[0], num_draft_layers=1, mask_token_id=30, selector_rank=4,
+                top_k=3, conv_group_size=4, num_anchors=1, loss_chunk_anchors=1)
+    base = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=24, head_dim=8,
+                       num_attention_heads=2, num_key_value_heads=1, num_hidden_layers=2)
+    return base, opts
+
+
+def tiny():
+    base, opts = tiny_config()
+    config = build_draft_config(base, opts)
+    config.known_prefix_tokens, config.context_window, config.mtp_prefix_rank = 2, 3, 4
+    model = QwenDMTPResidualModel(config)
+    model.set_embedding_head_trainable(False)
+    return model
+
+
+class TestDMTPResidual(unittest.TestCase):
+    def test_deepspec_recipe_and_shared_parameters_match_dflash2(self):
+        ref = load_config("config/dflash2/dflash2_qwen3_8_27b_4k.py")
+        cfg = load_config("config/dmtp/dmtp_qwen3_8_27b_4k.py")
+        self.assertEqual(cfg.model, ref.model)
+        self.assertEqual(cfg.data, ref.data)
+        self.assertEqual(cfg.logging, ref.logging)
+        self.assertEqual(cfg.seed, ref.seed)
+        self.assertEqual({k: v for k, v in cfg.train.items() if k != "trainer_cls"},
+                         {k: v for k, v in ref.train.items() if k != "trainer_cls"})
+        base, opts = tiny_config()
+        torch.manual_seed(42)
+        reference = Qwen3DFlash2Model(build_draft_config(base, opts))
+        torch.manual_seed(42)
+        model = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+        self.assertIsNone(model.config.context_window)
+        params = dict(model.named_parameters())
+        for name, param in reference.named_parameters():
+            torch.testing.assert_close(params[name], param, rtol=0, atol=0)
+        pos = torch.tensor([[0, 2048, 4095]])
+        inputs = torch.zeros(1, 3, 16, dtype=torch.bfloat16)
+        actual = model.bfloat16().rotary_emb(inputs, pos)
+        expected = reference.bfloat16().rotary_emb(inputs, pos)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        anchors = torch.tensor([[3000]])
+        mask = create_dspark_attention_mask(anchor_positions=anchors, block_keep_mask=anchors > 0,
+            seq_len=4096, block_size=8, context_window=model.config.context_window, device=anchors.device)
+        self.assertTrue(mask.mask_mod(0, 0, 7, 0))
+        self.assertFalse(mask.mask_mod(0, 0, 7, 3000))
+
+    def test_silu_conditioner_and_legacy_resume(self):
+        base, opts = tiny_config()
+        model = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+        adapter = model.mtp_prefix_conditioner
+        hidden = torch.randn(2, model.config.hidden_size, requires_grad=True)
+        delta = adapter(hidden)
+        torch.testing.assert_close(delta, torch.zeros_like(delta))
+        delta.sum().backward()
+        self.assertGreater(adapter.up.weight.grad.abs().sum().item(), 0)
+        self.assertIsNone(hidden.grad)
+        with torch.no_grad():
+            adapter.up.weight.normal_()
+        x = hidden.detach() * (hidden.detach().square().mean(-1, keepdim=True) + adapter.eps).rsqrt()
+        expected = adapter.up(torch.nn.functional.silu(adapter.down(x)))
+        torch.testing.assert_close(adapter(hidden), expected)
+        self.assertFalse(torch.allclose(adapter(hidden), adapter.up(adapter.down(x))))
+        with tempfile.TemporaryDirectory() as temp:
+            model.save_pretrained(temp)
+            resumed = build_dmtp_config(base, opts, resume_dir=temp)
+            self.assertEqual(resumed.mtp_prefix_activation, "silu")
+            restored = QwenDMTPResidualModel.from_pretrained(temp)
+            torch.testing.assert_close(restored.mtp_prefix_conditioner(hidden), expected)
+            del model.config.mtp_prefix_activation
+            model.config.save_pretrained(temp)
+            resumed = build_dmtp_config(base, opts, resume_dir=temp)
+            self.assertEqual(resumed.mtp_prefix_activation, "none")
+            restored = QwenDMTPResidualModel.from_pretrained(temp)
+            torch.testing.assert_close(restored.mtp_prefix_conditioner(hidden), adapter.up(adapter.down(x)))
+
+    def test_checkpoint_recipe_compatibility(self):
+        base, opts = tiny_config()
+        with tempfile.TemporaryDirectory() as temp:
+            source, output = Path(temp)/"train", Path(temp)/"serve"
+            tiny().save_pretrained(source)
+            with self.assertRaisesRegex(ValueError, "different DMTP draft architectures"):
+                build_dmtp_config(base, opts, resume_dir=source)
+            cfg = build_dmtp_config(base, opts)
+            QwenDMTPResidualModel(cfg).save_pretrained(source)
+            self.assertIsNone(build_dmtp_config(base, opts, resume_dir=source).context_window)
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                export_checkpoint(source, output)
+            self.assertFalse(output.exists())
+
+    def test_long_positions_retain_fp32_rotary_frequencies(self):
+        model = tiny()
+        pos = torch.tensor([[0, 2048, 4095]])
+        hidden = torch.zeros(1, 3, 16)
+        reference = model.rotary_emb(hidden, pos)
+        actual = model.bfloat16().rotary_emb(hidden.bfloat16(), pos)
+        for got, want in zip(actual, reference):
+            self.assertEqual(got.dtype, torch.float32)
+            torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    def test_window_and_isolation(self):
+        anchors = torch.tensor([[4, 6]])
+        mask = create_dspark_attention_mask(anchor_positions=anchors, block_keep_mask=anchors > 0,
+            seq_len=9, block_size=8, context_window=3, device=anchors.device)
+        for q in range(16):
+            visible = [k for k in range(25) if mask.mask_mod(0, 0, q, k)]
+            start = q // 8
+            a = anchors[0, start].item()
+            self.assertEqual(visible, list(range(a-3, a)) + list(range(9+8*start, 17+8*start)))
+
+    def test_anchor_requires_a_supervised_t2(self):
+        base, opts = tiny_config()
+        opts.num_anchors = 8
+        model = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+        # Row 0 has a supervised triple at 3 and a pair at the end.
+        # Row 1 starts with a triple at 0 (no MTP history) and ends with a pair.
+        mask = torch.tensor([[1, 1, 0, 1, 1, 1, 0, 1, 1],
+                             [1, 1, 1, 0, 0, 0, 0, 1, 1]])
+        ids = torch.arange(9).expand(2, -1)
+        hidden = torch.randn(2, 9, 16)
+        with patch.object(model, "_slot_inputs", wraps=model._slot_inputs) as slots, \
+                patch.object(model, "_project_blocks") as project, \
+                patch("deepspec.modeling.dspark.common.add_metric") as log, \
+                torch.compiler.set_stance("force_eager"):
+            model(ids, hidden, mask, hidden, hidden)
+        _, anchors, keep, _ = slots.call_args.args
+        self.assertEqual(anchors[keep].tolist(), [3])
+        self.assertEqual(keep.sum(1).tolist(), [1, 0])
+        labels, valid = project.call_args.args[3:5]
+        self.assertEqual(labels[valid].tolist(), [5])
+        torch.testing.assert_close(valid[..., 0], keep)
+        counts = {args[0]: args[1].item() for args, _ in log.call_args_list}
+        self.assertEqual(counts["valid_anchors_abs"], 1)
+        self.assertEqual(counts["sampled_anchors_abs"], 1)
+        for length in (1, 2):
+            _, short_keep = sample_anchor_positions(seq_len=length, loss_mask=mask[:, :length],
+                num_anchors=8, device=ids.device, anchor_span=model.anchor_span)
+            self.assertFalse(short_keep.any())
+
+    def test_suffix_alignment_and_gradients(self):
+        torch.manual_seed(17)
+        model = QwenDMTPResidualModel(build_dmtp_config(*tiny_config()))
+        model.set_embedding_head_trainable(False)
+        ids = torch.arange(10)[None]
+        anchor, keep = torch.tensor([[2]]), torch.tensor([[True]])
+        mask = torch.ones_like(ids)
+        mask[:, 7] = 0
+        mtp = torch.randn(1, 10, 16)
+        teacher = torch.randn_like(mtp)
+        base_slots = model._slot_inputs(ids, anchor, keep, mtp[:, 2:3])
+        torch.testing.assert_close(base_slots, model.embed_tokens(torch.tensor([[2, 3] + [30]*6])))
+        with torch.no_grad():
+            model.mtp_prefix_conditioner.up.weight.fill_(0.2)
+        actual = model._slot_inputs(ids, anchor, keep, mtp[:, 2:3])
+        torch.testing.assert_close(base_slots[:, [0,2,3,4,5,6,7]], actual[:, [0,2,3,4,5,6,7]])
+        self.assertFalse(torch.equal(actual[:, 1], base_slots[:, 1]))
+        with patch("deepspec.modeling.dmtp_residual.modeling.sample_anchor_positions", return_value=(anchor, keep)), \
+                patch.object(model, "_project_blocks", wraps=model._project_blocks) as project, \
+                torch.compiler.set_stance("force_eager"):
+            loss = compute_loss(model(ids, teacher, mask, teacher, mtp), model.config)
+            loss.backward()
+        _, reference, previous, labels, valid, _ = project.call_args.args
+        torch.testing.assert_close(reference, teacher[:, None, 3:9])
+        self.assertEqual(previous.tolist(), [[[3,4,5,6,7,8]]])
+        self.assertEqual(labels.tolist(), [[[4,5,6,7,8,9]]])
+        self.assertEqual(valid.tolist(), [[[True,True,True,False,False,False]]])
+        for param in (model.mtp_prefix_conditioner.up.weight, model.selector.projection.weight,
+                      model.layers[0].self_attn.q_proj.weight):
+            self.assertGreater(param.grad.abs().sum().item(), 0)
+        self.assertIsNone(model.lm_head.weight.grad)
+        self.assertIsNone(model.embed_tokens.weight.grad)
+
+    def test_export_separates_shared_tables(self):
+        model = tiny()
+        with tempfile.TemporaryDirectory() as temp:
+            source, output = Path(temp)/"train", Path(temp)/"serve"
+            model.save_pretrained(source, max_shard_size="6KB")
+            export_checkpoint(source, output)
+            with safe_open(output/"model.safetensors", framework="pt") as weights:
+                self.assertNotIn("embed_tokens.weight", weights.keys())
+                self.assertNotIn("lm_head.weight", weights.keys())
+                torch.testing.assert_close(weights.get_tensor("candidate_selector.predecessor_codebook"),
+                                           model.selector.predecessor.weight)
+                torch.testing.assert_close(weights.get_tensor("layers.0.attention_conv.kernel_projection.weight"),
+                                           model.layers[0].attention_conv.delta_weight)
+            with self.assertRaises(FileExistsError):
+                export_checkpoint(source, output)

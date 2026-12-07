@@ -4,9 +4,9 @@ from deepspec.modeling.dflash2.loss import compute_loss
 from deepspec.trainer.dspark_trainer import Qwen3DSparkTrainer
 
 
-class Qwen3DFlash2Trainer(Qwen3DSparkTrainer):
-    environment_options = {
-        f"DFLASH2_{key.upper()}": f"model.{key}"
+def draft_selector_environment_options(prefix):
+    return {
+        f"{prefix}_{key.upper()}": f"model.{key}"
         for key in (
             *LOSS_WEIGHTS,
             "position_weighting",
@@ -16,6 +16,10 @@ class Qwen3DFlash2Trainer(Qwen3DSparkTrainer):
             "top_k",
         )
     }
+
+
+class Qwen3DFlash2Trainer(Qwen3DSparkTrainer):
+    environment_options = draft_selector_environment_options("DFLASH2")
 
     def _build_draft_model(self, *, target_config, model_args):
         draft_config = build_draft_config(target_config, model_args)

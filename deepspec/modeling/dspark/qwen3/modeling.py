@@ -37,7 +37,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     q_len = q.size(-2)
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
-    return q_embed, k_embed
+    return q_embed.to(q.dtype), k_embed.to(k.dtype)
 
 
 class Qwen3DSparkAttention(nn.Module):
@@ -201,6 +201,7 @@ class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
 class Qwen3DSparkModel(Qwen3PreTrainedModel):
     first_prediction_slot = 0
     anchor_padding_multiple = None
+    anchor_span = 2
     _no_split_modules = ["Qwen3DSparkDecoderLayer"]
     decoder_layer_cls = Qwen3DSparkDecoderLayer
 
@@ -401,6 +402,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             num_anchors=self.num_anchors,
             device=device,
             padding_multiple=self.anchor_padding_multiple,
+            anchor_span=self.anchor_span,
         )
         noise_embedding = create_noise_embed(
             self.embed_tokens,
@@ -443,11 +445,17 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         loss_mask: torch.Tensor,
         target_last_hidden_states: Optional[torch.Tensor] = None,
     ) -> DSparkForwardOutput:
-        bsz, seq_len = input_ids.shape
-        device = input_ids.device
         output_hidden, anchor_positions, block_keep_mask = self._training_blocks(
             input_ids, target_hidden_states, loss_mask
         )
+        return self._supervise_blocks(input_ids, loss_mask, target_last_hidden_states,
+                                      output_hidden, anchor_positions, block_keep_mask)
+
+    def _supervise_blocks(self, input_ids, loss_mask, target_last_hidden_states,
+                          output_hidden, anchor_positions, block_keep_mask, sampler_mask=None):
+        """anchor_positions points to the predecessor of the first supervised label."""
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
         num_blocks = anchor_positions.size(1)
         output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
         output_hidden_4d = output_hidden_4d[:, :, self.first_prediction_slot:]
@@ -490,11 +498,12 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
         )
         log_sampler_stats(
             seq_len=seq_len,
-            loss_mask=loss_mask,
+            loss_mask=loss_mask if sampler_mask is None else sampler_mask,
             eval_mask=eval_mask,
             block_keep_mask=block_keep_mask,
             block_size=num_predictions,
             num_anchors=self.num_anchors,
+            anchor_span=self.anchor_span,
         )
 
         return self._project_blocks(

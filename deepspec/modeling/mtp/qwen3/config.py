@@ -11,7 +11,7 @@ class MTP7Config(Qwen3Config):
     ignore_keys_at_rope_validation = Qwen3_5TextConfig.ignore_keys_at_rope_validation
 
 
-def build_draft_config(target_config, model_args):
+def build_decoder_config(target_config):
     config = full_attention_draft_config(target_config, 1)
     text = target_config.get_text_config()
     if text.model_type == "qwen3_5_text" and getattr(text, "mtp_num_hidden_layers", 0):
@@ -23,6 +23,11 @@ def build_draft_config(target_config, model_args):
         fields["rope_parameters"] = deepcopy(text.rope_parameters)
         config = MTP7Config.from_dict(fields)
         config.native_qwen_mtp = True
+    return config
+
+
+def build_draft_config(target_config, model_args):
+    config = build_decoder_config(target_config)
     config.architectures = ["Qwen3MTP7Model"]
     config.num_mtp_steps = 7
     config.loss_chunk_tokens = int(model_args.loss_chunk_tokens)

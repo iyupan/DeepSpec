@@ -82,6 +82,7 @@ def create_dspark_attention_mask(
     seq_len: int,
     block_size: int,
     device: torch.device,
+    context_window: int | None = None,
 ):
     def dspark_mask_mod(b, h, q_idx, kv_idx):
         del h
@@ -89,6 +90,8 @@ def create_dspark_attention_mask(
         anchor_pos = anchor_positions[b, q_block_id]
         is_context = kv_idx < seq_len
         mask_context = is_context & (kv_idx < anchor_pos)
+        if context_window is not None:
+            mask_context = mask_context & (kv_idx >= anchor_pos - context_window)
         is_draft = kv_idx >= seq_len
         kv_block_id = (kv_idx - seq_len) // block_size
         mask_draft = is_draft & (q_block_id == kv_block_id)
@@ -110,14 +113,13 @@ def build_anchor_candidate_mask(
     *,
     seq_len: int,
     loss_mask: torch.Tensor,
+    anchor_span: int = 2,
 ) -> torch.Tensor:
-    num_candidates = max(seq_len - 1, 0)
-    if num_candidates == 0:
+    """A candidate needs consecutive supervised tokens through its first draft label."""
+    if seq_len < anchor_span:
         return loss_mask[:, :0].bool()
-
-    anchor_valid = loss_mask[:, :num_candidates] > 0.5
-    first_target_valid = loss_mask[:, 1 : num_candidates + 1] > 0.5
-    return anchor_valid & first_target_valid
+    supervised = loss_mask[:, :seq_len] > 0.5
+    return supervised.unfold(1, anchor_span, 1).all(dim=-1)
 
 
 def sample_anchor_positions(
@@ -127,10 +129,12 @@ def sample_anchor_positions(
     num_anchors: int,
     device: torch.device,
     padding_multiple: int | None = None,
+    anchor_span: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     valid = build_anchor_candidate_mask(
         seq_len=seq_len,
         loss_mask=loss_mask,
+        anchor_span=anchor_span,
     )
     valid_counts = valid.sum(dim=1)
     bsz = loss_mask.shape[0]
@@ -209,10 +213,12 @@ def log_sampler_stats(
     eval_mask: torch.Tensor,
     block_size: int,
     num_anchors: int,
+    anchor_span: int = 2,
 ) -> None:
     valid_anchor_mask = build_anchor_candidate_mask(
         seq_len=seq_len,
         loss_mask=loss_mask,
+        anchor_span=anchor_span,
     )
     valid_anchor_counts = valid_anchor_mask.sum(dim=1).to(torch.float32)
     valid_anchor_ratios = valid_anchor_counts / max(float(seq_len), 1.0)

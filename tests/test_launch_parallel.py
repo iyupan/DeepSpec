@@ -66,6 +66,19 @@ class TestLaunchParallel(unittest.TestCase):
                 self.assertEqual(cfg.data.train_data_path, "/data/path with spaces/x=y.jsonl")
                 self.assertEqual((cfg.seed, cfg.model.dpace_alpha, cfg.logging.logging_steps), (77, 0.6, 2))
 
+    def test_dmtp_environment_options(self):
+        recipe = "config/dmtp/dmtp_qwen3_8_27b_4k.py"
+        options = dict(draft_ce_weight=0, draft_tv_weight=0.4, selector_ce_weight=0.5,
+                       selector_tv_weight=0.25, position_weighting="dpace", dpace_alpha=0.8,
+                       loss_decay_gamma=2, selector_miss_policy="strict", top_k=8)
+        env = {f"DMTP_{key.upper()}": str(value) for key, value in options.items()}
+        cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": recipe, **env})
+        self.assertEqual({key: cfg.model[key] for key in options}, options)
+        cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": recipe, "DFLASH2_DRAFT_TV_WEIGHT": "9"})
+        self.assertEqual(cfg._origin_opts, [])
+        cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, **env})
+        self.assertEqual(cfg._origin_opts, [])
+
     def test_override_order_and_existing_key_validation(self):
         env = {"config_path": "unused.py", "DFLASH2_TOP_K": "8", "DEEPSPEC_OPT__MODEL__TOP_K": "12",
                "TRAIN_OPTS": "model.top_k=14"}

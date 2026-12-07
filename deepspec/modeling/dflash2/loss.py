@@ -129,7 +129,7 @@ def compute_loss(outputs, config):
     for key, term in zip(LOSS_WEIGHTS, terms):
         add_metric(key.removesuffix("_weight"), term, den=local_weight)
     # Shared draft metrics index CE by prediction step and TV/acceptance from zero.
-    for slot, (count, ce, tv) in enumerate(slot_stats.T):
+    for slot, (count, ce, tv) in enumerate(slot_stats.T, start=getattr(config, "known_prefix_tokens", 1) - 1):
         add_metric(f"ce@{slot + 1}", ce, den=count)
         if config.draft_tv_weight:
             add_metric(f"tv_loss@{slot}", tv, den=count)

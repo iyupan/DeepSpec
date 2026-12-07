@@ -31,11 +31,16 @@ class Qwen3MTP7Model(Qwen3PreTrainedModel):
     # Only the teacher's post-final-norm hidden is consumed.
     target_layer_ids = None
 
-    def __init__(self, config):
+    def __init__(self, config, *, include_vocab_tables=True):
         super().__init__(config)
         width = config.hidden_size
-        self.embed_tokens = nn.Embedding(config.vocab_size, width, padding_idx=config.pad_token_id)
-        self.lm_head = nn.Linear(width, config.vocab_size, bias=False)
+        if include_vocab_tables:
+            self.embed_tokens = nn.Embedding(config.vocab_size, width, padding_idx=config.pad_token_id)
+            self.lm_head = nn.Linear(width, config.vocab_size, bias=False)
+        else:
+            # The frozen capture path binds the teacher embedding and returns hidden rows.
+            self.embed_tokens = nn.Identity()
+            self.lm_head = nn.Identity()
         self.native_qwen_mtp = getattr(config, "native_qwen_mtp", False)
         norm = Qwen3_5RMSNorm if self.native_qwen_mtp else Qwen3RMSNorm
         attention = NativeMTPAttention if self.native_qwen_mtp else MTPAttention

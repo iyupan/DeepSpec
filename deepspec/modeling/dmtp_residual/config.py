@@ -1,0 +1,48 @@
+from transformers import Qwen3Config
+
+from deepspec.modeling.dflash2.config import build_draft_config as build_dflash2_config
+
+
+def build_draft_config(target_config, model_args, *, resume_dir=None):
+    config = build_dflash2_config(target_config, model_args)
+    config.context_window = None
+    config.known_prefix_tokens = 2
+    config.mtp_prefix_rank = 256
+    config.architectures = ["QwenDMTPResidualModel"]
+    saved = Qwen3Config.from_pretrained(resume_dir) if resume_dir else None
+    if saved is not None and saved.architectures != config.architectures:
+        raise ValueError("This checkpoint was created by a different draft architecture")
+    warm_start = model_args.get("draft_init_path")
+    if saved is not None and bool(warm_start) != (saved.context_window is not None):
+        raise ValueError("Checkpoint and recipe use different DMTP draft architectures. "
+                         "Select the matching recipe or use a new EXP_NAME.")
+    # Checkpoints predating this field used two linear projections.
+    if saved is not None:
+        config.mtp_prefix_activation = getattr(saved, "mtp_prefix_activation", "none")
+    else:
+        config.mtp_prefix_activation = "none" if warm_start else "silu"
+    if not warm_start:
+        return config
+
+    # Native Qwen uses a different head dimension and KV geometry. The published
+    # DFlash2 is the source of truth for the suffix attention, RoPE and MLP.
+    base = saved or Qwen3Config.from_pretrained(warm_start)
+    source_fields = vars(base) if resume_dir else base.dflash_config
+    for key in ("hidden_size", "vocab_size", "num_hidden_layers", "num_target_layers"):
+        if getattr(base, key) != getattr(config, key):
+            raise ValueError(f"The target and draft recipe disagree with the DFlash2 {key}")
+    for key in ("target_layer_ids", "block_size", "mask_token_id", "selector_rank",
+                "conv_group_size", "conv_kernel_size"):
+        if source_fields[key] != getattr(config, key):
+            raise ValueError(f"DFlash2 {key} disagrees with training config")
+    for key in ("num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size",
+                "rope_parameters", "rms_norm_eps", "hidden_act", "max_position_embeddings",
+                "pad_token_id", "bos_token_id", "eos_token_id"):
+        setattr(config, key, getattr(base, key))
+    config.context_window = base.context_window if resume_dir else base.sliding_window
+    if (config.num_hidden_layers != 5 or config.context_window != 2048
+            or (not resume_dir and base.layer_types != ["sliding_attention"] * 5)):
+        raise ValueError("Expected a five-layer, 2048-token anchor-window draft")
+    # Masking is anchor-relative and is applied by the explicit FlexAttention mask.
+    config.layer_types = ["full_attention"] * config.num_hidden_layers
+    return config
