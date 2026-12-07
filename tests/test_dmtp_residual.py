@@ -8,7 +8,7 @@ from safetensors import safe_open
 from transformers import Qwen3Config
 
 from deepspec.modeling.dflash2.config import build_draft_config
-from deepspec.modeling.dflash2.loss import compute_loss
+from deepspec.modeling.dflash2.loss import compute_loss, token_ce, total_variation
 from deepspec.modeling.dflash2.modeling import Qwen3DFlash2Model
 from deepspec.modeling.dmtp_residual.config import build_draft_config as build_dmtp_config
 from deepspec.modeling.dmtp_residual.export import export_checkpoint
@@ -190,6 +190,27 @@ class TestDMTPResidual(unittest.TestCase):
             self.assertGreater(param.grad.abs().sum().item(), 0)
         self.assertIsNone(model.lm_head.weight.grad)
         self.assertIsNone(model.embed_tokens.weight.grad)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @torch.no_grad()
+    def test_native_metrics_match_dense_with_masked_anchors(self):
+        model = tiny().cuda().bfloat16()
+        hidden = torch.randn(2, 7, 16, device="cuda", dtype=torch.bfloat16)
+        teacher = torch.randn_like(hidden)
+        labels = torch.randint(32, (2, 7), device="cuda")
+        keep = labels % 3 == 0
+        keep[1] = False
+        for valid, reference in ((keep, teacher), (keep, hidden), (torch.zeros_like(keep), teacher)):
+            with patch("deepspec.modeling.dmtp_residual.modeling.add_metric") as log:
+                model._record_native_step(hidden, reference, labels, valid)
+            draft_logits = model.compute_logits(hidden)
+            ce = (token_ce(draft_logits, labels) * valid).sum()
+            tv = (total_variation(draft_logits, model.compute_logits(reference)) * valid).sum()
+            expected = {"ce@1": ce, "tv_loss@0": tv, "accept_rate@0": valid.sum() - tv}
+            self.assertEqual(len(log.call_args_list), len(expected))
+            for (name, value), kwargs in log.call_args_list:
+                torch.testing.assert_close(value, expected[name], rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(kwargs["den"], valid.sum())
 
     def test_export_separates_shared_tables(self):
         model = tiny()

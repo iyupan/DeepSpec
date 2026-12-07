@@ -126,6 +126,15 @@ class _VocabularyLoss(torch.autograd.Function):
         return gradient, None, None, None, None, None, None
 
 
+@torch.no_grad()
+def paired_token_losses(logits, labels):
+    """CE and TV for matching draft/teacher rows packed into one projection."""
+    draft, teacher = logits.chunk(2, dim=0)
+    maximum, denominator, _ = _stats(teacher)
+    rows = torch.arange(labels.numel(), device=labels.device)
+    return _VocabularyLoss.apply(draft, teacher, rows, labels.contiguous(), maximum, denominator, None)
+
+
 class BlockTeacherProjection:
     """Share a teacher vocabulary row across all anchor slots referring to its position."""
 

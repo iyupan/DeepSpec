@@ -79,12 +79,29 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
     @torch.no_grad()
     def _record_native_step(self, hidden, teacher, labels, keep):
         ce = tv = hidden.new_zeros((), dtype=torch.float32)
-        for start in range(0, labels.size(1), self.config.loss_chunk_anchors):
-            span = slice(start, start + self.config.loss_chunk_anchors)
-            logits = self.compute_logits(hidden[:, span])
-            reference = self.compute_logits(teacher[:, span])
-            ce = ce + (token_ce(logits, labels[:, span]) * keep[:, span]).sum()
-            tv = tv + (total_variation(logits, reference) * keep[:, span]).sum()
+        if hidden.is_cuda and hidden.dtype in (torch.bfloat16, torch.float16):
+            from deepspec.modeling.mtp.fused_loss import paired_token_losses
+
+            hidden = hidden.flatten(0, 1)
+            teacher = teacher.flatten(0, 1)
+            labels = labels.flatten()
+            valid = keep.flatten()
+            # The tiled loss keeps two low-precision projections, without full
+            # FP32 probability tensors. Batch more rows per vocabulary GEMM.
+            rows_per_chunk = min(256, 4 * self.config.loss_chunk_anchors)
+            for start in range(0, labels.numel(), rows_per_chunk):
+                span = slice(start, start + rows_per_chunk)
+                pair = torch.cat((hidden[span], teacher[span]))
+                ce_rows, tv_rows = paired_token_losses(self.compute_logits(pair), labels[span])
+                ce = ce + (ce_rows * valid[span]).sum()
+                tv = tv + (tv_rows * valid[span]).sum()
+        else:
+            for start in range(0, labels.size(1), self.config.loss_chunk_anchors):
+                span = slice(start, start + self.config.loss_chunk_anchors)
+                logits = self.compute_logits(hidden[:, span])
+                reference = self.compute_logits(teacher[:, span])
+                ce = ce + (token_ce(logits, labels[:, span]) * keep[:, span]).sum()
+                tv = tv + (total_variation(logits, reference) * keep[:, span]).sum()
         count = keep.sum()
         add_metric("ce@1", ce, den=count)
         add_metric("tv_loss@0", tv, den=count)
