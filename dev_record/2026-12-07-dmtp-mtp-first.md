@@ -12,23 +12,29 @@
 
 ## 启动与导出
 
-在这台机器上使用以下命令。示例使用独立实验名和仓库默认的 checkpoint、TensorBoard 根目录。复用同一实验名会从最近的完整训练 checkpoint 恢复，续训时只需保留主干和训练 checkpoint。
+在这台机器上使用以下命令。示例将 checkpoint 和 TensorBoard 事件写入同一实验目录，每 100 步保存一次。复用同一实验名会从最近的完整训练 checkpoint 恢复，续训时只需保留主干和训练 checkpoint。
 
 ```bash
-cd /extra_panyu/project/DeepSpec-dmtp
+export OUTPUT_DIR=/extra_panyu/exp/DeepSpec
+export SAVE_STEPS=100
 export CONFIG_PATH=config/dmtp/dmtp_qwen3_8_27b_4k.py
 export MODEL_PATH=/extra_panyu/hf/model/Qwen/Qwen3.8-27B
 unset DEEPSPEC_OPT__MODEL__DRAFT_INIT_PATH
-export EXP_NAME=dmtp_deepspec_silu_qwen38_27b_4k_run1
-bash scripts/train/launch_parallel.sh
+export EXP_NAME=dmtp_qwen3_8_27b_4k_run1
+# 以下四项是默认值，需要调整时覆盖对应变量。
+export DMTP_DRAFT_CE_WEIGHT=0.1
+export DMTP_DRAFT_TV_WEIGHT=1.8
+export DMTP_SELECTOR_CE_WEIGHT=1.0
+export DMTP_SELECTOR_TV_WEIGHT=0.0
+bash /extra_panyu/project/DeepSpec/scripts/train/launch_parallel.sh
 ```
 
-启动新版 DMTP 时，四个 loss 系数可通过 `DMTP_DRAFT_CE_WEIGHT`、`DMTP_DRAFT_TV_WEIGHT`、`DMTP_SELECTOR_CE_WEIGHT` 和 `DMTP_SELECTOR_TV_WEIGHT` 设置。其余可覆盖项为 `DMTP_POSITION_WEIGHTING`、`DMTP_DPACE_ALPHA`、`DMTP_LOSS_DECAY_GAMMA`、`DMTP_SELECTOR_MISS_POLICY` 和 `DMTP_TOP_K`。DFlash2 配置继续使用 `DFLASH2_` 前缀。
+这些系数作用于 T2–T7。由于 TV 等于 L1 的一半，默认 draft 系数相当于 DSpark 的 0.1 × CE + 0.9 × L1。若希望使用 0.1 × CE + 0.9 × TV，设置 `DMTP_DRAFT_TV_WEIGHT=0.9`。其余可覆盖项为 `DMTP_POSITION_WEIGHTING`、`DMTP_DPACE_ALPHA`、`DMTP_LOSS_DECAY_GAMMA`、`DMTP_SELECTOR_MISS_POLICY` 和 `DMTP_TOP_K`。DFlash2 配置继续使用 `DFLASH2_` 前缀。
 
 训练 checkpoint 使用仓库的 resume 格式。两种 attention 配方各用独立实验目录。原 IncoAI 实验可用 `config/dmtp/dmtp_qwen3_8_27b_incoai_4k.py` 续训，首次热启动时可指定 `DEEPSPEC_OPT__MODEL__DRAFT_INIT_PATH`。下方导出命令适用于 IncoAI 配方。当前 sglang-dmtp 的 27B 适配器要求 128 维 head 和 2048-token 窗口，默认 DeepSpec 对比配方需要另行适配服务端。导出命令只读训练 checkpoint，目标目录须为新路径。
 
 ```bash
-cd /extra_panyu/project/DeepSpec-dmtp
+cd /extra_panyu/project/DeepSpec
 .venv/bin/python -m deepspec.modeling.dmtp_residual.export "$TRAIN_CKPT" "$SERVING_DRAFT"
 ```
 
