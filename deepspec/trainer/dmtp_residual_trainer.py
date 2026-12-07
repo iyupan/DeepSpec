@@ -33,6 +33,7 @@ class QwenDMTPResidualTrainer(Qwen3DFlash2Trainer):
             raise ValueError("This DMTP recipe requires the native Qwen MTP checkpoint")
         native = Qwen3MTP7Model(config, include_vocab_tables=False)
         native.rotary_emb = PredictorRotaryEmbedding(config)
+        native.attention.use_fp32_rotary = True
         load_native_mtp(native, path)
         self.native_mtp = native.to(self.device, self.precision_dtype).requires_grad_(False).eval()
         self.native_mtp.embed_tokens = self.target_backbone.get_input_embeddings()

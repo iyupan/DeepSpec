@@ -64,7 +64,8 @@ def _attend_step(module, hidden, rotary, history, mask, query, gate=None):
     key = module.k_norm(module.k_proj(hidden).view(shape)).transpose(1, 2)
     value = module.v_proj(hidden).view(shape).transpose(1, 2)
     query, key = apply_rotary_pos_emb(query, key, *rotary)
-    query, key = query.to(value.dtype), key.to(value.dtype)
+    if getattr(module, "use_fp32_rotary", False):
+        query, key = query.to(value.dtype), key.to(value.dtype)
     source = (key.contiguous(), value.contiguous())
     output = attend_to_sources(query, (*history, source), mask)
     output = output.transpose(1, 2).reshape(*hidden.shape[:2], -1)

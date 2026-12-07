@@ -41,12 +41,20 @@ class MTPPrefixConditioner(nn.Module):
 
 class QwenDMTPResidualModel(Qwen3DFlash2Model):
     first_prediction_slot = 2
-    anchor_span = 3  # A, T1, and the first draft label T2.
+
+    @staticmethod
+    def anchor_candidate_mask(*, seq_len, loss_mask):
+        # A and T1 condition the suffix. T2 is its first trainable label.
+        if seq_len < 3:
+            return loss_mask[:, :0].bool()
+        return (loss_mask[:, :seq_len] > 0.5).unfold(1, 3, 1).all(dim=-1)
 
     def __init__(self, config):
         super().__init__(config)
         if config.context_window is not None:
             self.rotary_emb = DraftRotaryEmbedding(config)
+            for layer in self.layers:
+                layer.self_attn.use_fp32_rotary = True
         config.mtp_prefix_activation = getattr(config, "mtp_prefix_activation", "none")
         self.mtp_prefix_conditioner = MTPPrefixConditioner(config)
         self.post_init()
@@ -89,7 +97,8 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
         sampler_mask = loss_mask * (pos > 0)
         anchors, keep = sample_anchor_positions(
             seq_len=length, loss_mask=sampler_mask, num_anchors=self.num_anchors,
-            device=input_ids.device, padding_multiple=self.anchor_padding_multiple, anchor_span=self.anchor_span,
+            device=input_ids.device, padding_multiple=self.anchor_padding_multiple,
+            candidate_mask_fn=self.anchor_candidate_mask,
         )
         rows = torch.arange(batch, device=input_ids.device)[:, None]
         hidden = mtp_hidden_states[rows, anchors]

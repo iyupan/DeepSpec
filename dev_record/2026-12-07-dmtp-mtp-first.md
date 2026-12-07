@@ -65,3 +65,9 @@ cd /extra_panyu/project/DeepSpec-dmtp
 新版 DMTP 四步分别为 54.19、54.21、50.21、48.44 秒，loss 分别为 8.7147、9.8037、9.0463、8.5906。八个 rank 均完成四次更新，单卡 PyTorch 峰值张量分配最高为 98.74 GiB。五组逐卡全部 256 个微批次的输入长度序列一致，后 3 步共 1,440,398 个输入 token。整轮估算不含启动、预热和 checkpoint 写盘。DFlash2 历史配方启用了 D-PACE 和 selector TV，此处比较包含配方差异。
 
 本次逐卡计时、训练日志与 TensorBoard 事件保存在本机临时目录 `/tmp/deepspec-dmtp-only-6erXjo1O`。[DFlash2 和 MTP7 历史记录](./2026-12-05-dflash2-qwen3_8-27b.md) · [DSpark 和 DMTP7 历史记录](./2026-12-01-dmtp7-qwen3_8-27b.md)
+
+## 与旧训练配方的兼容性
+
+三位置 anchor 资格检查位于新版 DMTP，旧模型使用基线提交 `99dead4` 中的相邻双位置检查。RoPE 后将 Q/K 转回 V 的 dtype 仅在新版 DMTP 的原生 T1 predictor 和窗口配方的 FP32 RoPE 层启用。
+
+对比 `99dead4` 与功能分支的四个旧配方（DSpark、DMTP7、DFlash2、MTP7）。固定随机种子，在 CPU 上分别以 FP32 和 BF16 运行微型模型，每组连续执行两次 AdamW 更新。逐步对比 loss、训练指标、参数梯度、更新后的模型状态与 PyTorch RNG 状态，16 组逐步结果均通过零容差校验。仓库完整回归测试 48 项通过。该对照覆盖单进程 eager 数值路径，未复现生产集群的多节点编译执行。

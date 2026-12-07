@@ -20,6 +20,7 @@ from typing_extensions import Tuple, Unpack
 from deepspec.modeling.dspark.common import (
     AcceptRatePredictor,
     DSparkForwardOutput,
+    build_anchor_candidate_mask,
     build_eval_mask,
     create_dspark_attention_mask,
     create_noise_embed,
@@ -37,7 +38,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     q_len = q.size(-2)
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
-    return q_embed.to(q.dtype), k_embed.to(k.dtype)
+    return q_embed, k_embed
 
 
 class Qwen3DSparkAttention(nn.Module):
@@ -114,6 +115,8 @@ class Qwen3DSparkAttention(nn.Module):
         v = v.transpose(1, 2)
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if getattr(self, "use_fp32_rotary", False):
+            q, k = q.to(v.dtype), k.to(v.dtype)
         if past_key_values is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
@@ -201,7 +204,7 @@ class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
 class Qwen3DSparkModel(Qwen3PreTrainedModel):
     first_prediction_slot = 0
     anchor_padding_multiple = None
-    anchor_span = 2
+    anchor_candidate_mask = staticmethod(build_anchor_candidate_mask)
     _no_split_modules = ["Qwen3DSparkDecoderLayer"]
     decoder_layer_cls = Qwen3DSparkDecoderLayer
 
@@ -402,7 +405,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             num_anchors=self.num_anchors,
             device=device,
             padding_multiple=self.anchor_padding_multiple,
-            anchor_span=self.anchor_span,
+            candidate_mask_fn=self.anchor_candidate_mask,
         )
         noise_embedding = create_noise_embed(
             self.embed_tokens,
@@ -503,7 +506,7 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
             block_keep_mask=block_keep_mask,
             block_size=num_predictions,
             num_anchors=self.num_anchors,
-            anchor_span=self.anchor_span,
+            candidate_mask_fn=self.anchor_candidate_mask,
         )
 
         return self._project_blocks(

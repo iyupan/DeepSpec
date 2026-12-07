@@ -155,7 +155,7 @@ class TestDMTPResidual(unittest.TestCase):
         self.assertEqual(counts["sampled_anchors_abs"], 1)
         for length in (1, 2):
             _, short_keep = sample_anchor_positions(seq_len=length, loss_mask=mask[:, :length],
-                num_anchors=8, device=ids.device, anchor_span=model.anchor_span)
+                num_anchors=8, device=ids.device, candidate_mask_fn=model.anchor_candidate_mask)
             self.assertFalse(short_keep.any())
 
     def test_suffix_alignment_and_gradients(self):
