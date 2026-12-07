@@ -167,15 +167,36 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
         cache.crop(start)
         return output
 
-    def _chunk_loss_sums(self, hidden, teacher, previous, labels, mask):
-        logits = self.compute_logits(hidden)
+    def apply_resume_config(self, requested):
+        # A runtime memory/speed choice. Older checkpoints lack this field.
+        self.config.cache_vocab_loss = getattr(requested, "cache_vocab_loss", False)
+
+    def _align_target_hidden(self, target_last_hidden_states, target_pred_indices):
+        if (getattr(self.config, "cache_vocab_loss", False)
+                and target_last_hidden_states.is_cuda
+                and target_last_hidden_states.dtype in (torch.bfloat16, torch.float16)
+                and 0 < target_pred_indices.numel() <= 4096
+                and not torch.compiler.is_compiling()):
+            from deepspec.modeling.mtp.fused_loss import BlockTeacherProjection
+
+            return BlockTeacherProjection(self.lm_head, target_last_hidden_states, target_pred_indices)
+        return super()._align_target_hidden(target_last_hidden_states, target_pred_indices)
+
+    def _chunk_loss_sums(self, hidden, teacher, previous, labels, mask, teacher_rows=None):
+        # Project all slot rows together so a frozen head uses one GEMM per chunk.
+        logits = self.compute_logits(hidden.flatten(0, -2)).unflatten(0, labels.shape)
         if self.markov_head is not None:
             logits = self.markov_head.apply_block_logits(logits, token_ids=previous, hidden_states=hidden)
-        logits = logits.float()
-        with torch.no_grad():
-            teacher_probs = self.compute_logits(teacher).float().softmax(-1)
-        ce = F.cross_entropy(logits.flatten(0, -2), labels.flatten(), reduction="none").view_as(mask)
-        tv = (logits.softmax(-1) - teacher_probs).abs().sum(-1) * 0.5
+        if teacher_rows is None:
+            logits = logits.float()
+            with torch.no_grad():
+                teacher_probs = (
+                    self.compute_logits(teacher.flatten(0, -2)).float().softmax(-1).unflatten(0, labels.shape)
+                )
+            ce = F.cross_entropy(logits.flatten(0, -2), labels.flatten(), reduction="none").view_as(mask)
+            tv = (logits.softmax(-1) - teacher_probs).abs().sum(-1) * 0.5
+        else:
+            ce, tv = teacher.token_losses(logits, teacher_rows, labels)
         confidence = self.predict_confidence_step(hidden, previous)
         bce = torch.zeros_like(tv) if confidence is None else F.binary_cross_entropy_with_logits(
             confidence, (1 - tv.detach()).clamp(0, 1), reduction="none",
@@ -187,11 +208,17 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
     @torch.compiler.disable
     def _project_blocks(self, output_hidden_4d, aligned_target_hidden, prev_token_ids,
                         target_ids, eval_mask, block_keep_mask):
-        # Recompute the vocabulary projections per chunk during backward. Returning
-        # only slot sums also keeps the full [B, anchors, 7, vocab] off the FSDP boundary.
-        tensors = (output_hidden_4d, aligned_target_hidden, prev_token_ids, target_ids, eval_mask)
+        cached = not torch.is_tensor(aligned_target_hidden)
         sums = 0
         for start in range(0, eval_mask.size(1), self.loss_chunk_anchors):
-            chunk = [value[:, start:start + self.loss_chunk_anchors] for value in tensors]
-            sums = sums + checkpoint(self._chunk_loss_sums, *chunk, use_reentrant=False)
+            span = slice(start, start + self.loss_chunk_anchors)
+            hidden = output_hidden_4d[:, span]
+            ids = prev_token_ids[:, span], target_ids[:, span], eval_mask[:, span]
+            if cached:
+                chunk = self._chunk_loss_sums(hidden, aligned_target_hidden, *ids,
+                                              teacher_rows=aligned_target_hidden.rows[:, span])
+            else:
+                chunk = checkpoint(self._chunk_loss_sums, hidden, aligned_target_hidden[:, span],
+                                   *ids, use_reentrant=False)
+            sums = sums + chunk
         return sums, eval_mask.sum((0, 1)).float()

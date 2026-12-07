@@ -5,6 +5,7 @@ def build_draft_config(target_config, model_args):
     config = build_dspark_config(target_config, model_args)
     config.architectures = ["Qwen3DMTP7Model"]
     config.loss_chunk_anchors = model_args.get("loss_chunk_anchors", 8)
+    config.cache_vocab_loss = model_args.get("cache_vocab_loss", False)
     config.conv_kernel_size = model_args.conv_kernel_size
     config.conv_group_size = model_args.conv_group_size
     for name in ("sandwich_norm", "slot_input_norm"):

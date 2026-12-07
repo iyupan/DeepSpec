@@ -18,6 +18,7 @@ model = dict(
     mask_token_id=248063,  # <|fim_pad|>
     num_anchors=512,
     loss_chunk_anchors=64,
+    cache_vocab_loss=True,
     conv_kernel_size=3,
     conv_group_size=64,
     sandwich_norm=False,
@@ -42,6 +43,7 @@ train = dict(
     max_train_steps=None,
     max_grad_norm=1.0,
     sharding_strategy="no_shard",
+    fsdp_ignore_frozen_vocab=True,
     torch_compile=False,
 )
 

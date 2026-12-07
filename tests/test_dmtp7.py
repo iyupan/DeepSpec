@@ -78,6 +78,25 @@ class TestDMTP7(unittest.TestCase):
         current.load_state_dict(legacy.state_dict(), strict=True)
         self.assertFalse(any("output_norm" in key for key in legacy.state_dict()))
 
+    def test_fsdp_excludes_only_frozen_vocab_tables_in_no_shard(self):
+        recipe = load_config("config/dmtp7/dmtp7_qwen3_8_27b_4k.py")
+        trainer = object.__new__(recipe.train.trainer_cls)
+        trainer.args = recipe
+        model, _, _ = tiny_model()
+        with patch("deepspec.trainer.base_trainer.BaseTrainer._wrap_with_fsdp") as wrap:
+            trainer._wrap_with_fsdp(model)
+            wrap.assert_called_with(model, ignored_modules=[model.embed_tokens, model.lm_head])
+            model.lm_head.requires_grad_(True)
+            trainer._wrap_with_fsdp(model)
+            wrap.assert_called_with(model, ignored_modules=[model.embed_tokens])
+            recipe.train.sharding_strategy = "full_shard"
+            trainer._wrap_with_fsdp(model)
+            wrap.assert_called_with(model, ignored_modules=None)
+            recipe.train.sharding_strategy = "no_shard"
+            recipe.train.fsdp_ignore_frozen_vocab = False
+            trainer._wrap_with_fsdp(model)
+            wrap.assert_called_with(model, ignored_modules=None)
+
     def test_sandwich_recipe_overrides(self):
         for suffix in ("", "_4k"):
             path = f"config/dmtp7/dmtp7_qwen3_8_27b{suffix}.py"
@@ -223,7 +242,11 @@ class TestDMTP7(unittest.TestCase):
         labels = torch.randint(48, prev.shape)
         mask = torch.rand(prev.shape) > 0.5
         mask[:, :, -1] = False
-        output = model._project_blocks(hidden, teacher, prev, labels, mask, None)
+        with patch.object(model, "compute_logits", wraps=model.compute_logits) as project:
+            output = model._project_blocks(hidden, teacher, prev, labels, mask, None)
+        # Draft and teacher each project one matrix per chunk, including the partial chunk.
+        self.assertEqual([call.args[0].shape for call in project.call_args_list],
+                         [(2 * 64 * 7, 16)] * 2 + [(2 * 3 * 7, 16)] * 2)
         actual = compute_dmtp7_loss(output, args.ce_weights, args.tv_weights, 1)
         logits = model.lm_head(hidden) + model.markov_head.project_bias(model.markov_head.get_prev_embeddings(prev))
         tv = (logits.softmax(-1) - model.lm_head(teacher).softmax(-1)).abs().sum(-1) / 2
@@ -241,6 +264,50 @@ class TestDMTP7(unittest.TestCase):
         parameters = (hidden, *model.confidence_head.parameters(), *model.markov_head.parameters())
         for a, b in zip(torch.autograd.grad(actual, parameters), torch.autograd.grad(expected, parameters)):
             torch.testing.assert_close(a, b)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cached_vocab_loss_matches_checkpointed_loss_and_gradients(self):
+        model, args, _ = tiny_model(loss_chunk_anchors=2)
+        model = model.cuda().bfloat16()
+        with torch.no_grad():
+            model.markov_head.markov_w2.weight.normal_(0, 0.05)
+        hidden = torch.randn(2, 5, 7, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        teacher = torch.randn(2, 12, 16, device="cuda", dtype=torch.bfloat16)
+        positions = torch.randint(12, hidden.shape[:-1], device="cuda")
+        previous = torch.randint(48, positions.shape, device="cuda")
+        labels = torch.randint(48, positions.shape, device="cuda")
+        mask = torch.rand(positions.shape, device="cuda") > 0.3
+        mask[1] = False
+        mask[:, :, -1] = False
+        params = (hidden, *model.markov_head.parameters(), *model.confidence_head.parameters())
+
+        def evaluate(cached):
+            model.config.cache_vocab_loss = cached
+            aligned = model._align_target_hidden(teacher, positions)
+            self.assertEqual(torch.is_tensor(aligned), not cached)
+            output = model._project_blocks(hidden, aligned, previous, labels, mask, None)
+            loss = compute_dmtp7_loss(output, args.ce_weights, args.tv_weights, 1.)
+            return output, loss, torch.autograd.grad(loss, params)
+
+        expected, ref_loss, ref_grads = evaluate(False)
+        actual, loss, grads = evaluate(True)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-6)
+        for grad, reference in zip(grads, ref_grads):
+            torch.testing.assert_close(grad.float(), reference.float(), rtol=0.015, atol=1e-5)
+
+    def test_legacy_checkpoint_uses_requested_vocab_cache_setting(self):
+        model, _, _ = tiny_model()
+        del model.config.cache_vocab_loss
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            Path(directory, "training_state.rank0.pt").touch()
+            for enabled in (True, False):
+                requested, _, _ = tiny_model(cache_vocab_loss=enabled)
+                restored = load_resume_draft_model(resume_checkpoint_dir=directory, draft_model=requested,
+                                                   device="cpu", precision_dtype=torch.float32, global_rank=0)
+                self.assertEqual(restored.config.cache_vocab_loss, enabled)
+                torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
 
     @torch.inference_mode()
     def test_training_blocks_match_incremental_sdpa(self):
