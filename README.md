@@ -108,6 +108,19 @@ DMTP7 recipes default to off. This flag can be combined with `DMTP_SANDWICH_NORM
 Enabling it appends `_slot_input_norm` to the default experiment name. When
 setting `EXP_NAME` explicitly, use a separate name for each architecture.
 
+Both DMTP7 recipes accept `DMTP7_LAYOUT`. With anchor at position `d`, all
+three layouts seed slot 0 by fusing the target features at `d-1` with the
+anchor token embedding. They supervise that slot on token `d+1`.
+
+| Layout | Visible context | Slot 0 RoPE position |
+| --- | --- | --- |
+| `original` (default) | Fused rows through `d-1` | `d` |
+| `predecessor` | Fused rows through `d-2` | `d-1` |
+| `hidden` | Projected target hidden states through `d-1` | `d` |
+
+Subsequent slots advance one position each. Nondefault layouts append their name
+to the default experiment name. Use the same layout when resuming a checkpoint.
+
 Both DMTP7 recipes accept `DMTP7_USE_SELECTOR=1` to train and sample all seven slots
 with the DFlash2 top-K candidate selector. The default (`0`) uses the existing
 DMTP7 Markov and confidence heads and per-slot CE/TV weights. Selector mode uses

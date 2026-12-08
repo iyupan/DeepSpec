@@ -83,6 +83,16 @@ class TestLaunchParallel(unittest.TestCase):
             self.assertFalse(off.model.use_selector)
             self.assertFalse(off.exp_name.endswith("_selector"))
 
+    def test_dmtp7_layout_switch(self):
+        for suffix in ("", "_4k"):
+            recipe = f"config/dmtp7/dmtp7_qwen3_8_27b{suffix}.py"
+            original = self.launch("launch_parallel.sh", {"CONFIG_PATH": recipe})
+            self.assertEqual(original.model.layout, "original")
+            for layout in ("hidden", "predecessor"):
+                cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": recipe, "DMTP7_LAYOUT": layout})
+                self.assertEqual(cfg.model.layout, layout)
+                self.assertEqual(cfg.exp_name, original.exp_name + "_" + layout)
+
     def test_dmtp_environment_options(self):
         recipe = "config/dmtp/dmtp_qwen3_8_27b_4k.py"
         options = dict(draft_ce_weight=0, draft_tv_weight=0.4, selector_ce_weight=0.5,

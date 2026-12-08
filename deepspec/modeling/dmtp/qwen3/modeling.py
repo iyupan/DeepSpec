@@ -12,6 +12,8 @@ from deepspec.modeling.dspark.common import (
 )
 from deepspec.modeling.dspark.qwen3.modeling import Qwen3DSparkDecoderLayer
 
+from .config import resolve_layout
+
 
 class SlotConv(nn.Module):
     """Two causal filters per branch, with channel kernels and group-shared deltas."""
@@ -79,6 +81,7 @@ class Qwen3DMTP7Model(Qwen3SelectorModel):
     _no_split_modules = ["QwenDMTP7Layer"]
 
     def __init__(self, config):
+        config.layout = resolve_layout(config)
         super().__init__(config)
         hidden = config.hidden_size
         self.selector = CandidateSelector(config) if getattr(config, "use_selector", False) else None
@@ -103,10 +106,18 @@ class Qwen3DMTP7Model(Qwen3SelectorModel):
         if self.markov_head is not None:
             nn.init.zeros_(self.markov_head.markov_w2.weight)
 
-    def _fuse(self, target_hidden, successor_ids):
-        teacher = self.prev_norm(self.fc(target_hidden))
+    def _fuse_projected(self, projected, successor_ids):
+        teacher = self.prev_norm(projected)
         anchor = self.emb_norm(self.embed_tokens(successor_ids))
         return self.prev_proj(torch.cat((teacher, anchor), dim=-1))
+
+    def _context_and_first(self, target_hidden, successor_ids, first_index):
+        projected = self.fc(target_hidden)
+        if self.config.layout == "hidden":
+            first = self._fuse_projected(projected[first_index], successor_ids[first_index])
+            return self.hidden_norm(projected), first
+        fused = self._fuse_projected(projected, successor_ids)
+        return self.hidden_norm(fused), fused[first_index]
 
     def _slot_inputs(self, first):
         mask = self.embed_tokens.weight[self.mask_token_id].expand(
@@ -137,18 +148,20 @@ class Qwen3DMTP7Model(Qwen3SelectorModel):
             keep = keep[:, :bucket_end]
         # The last context row has no successor and is invisible to every query.
         successor_ids = torch.cat((input_ids[:, 1:], input_ids[:, -1:]), dim=1)
-        fused = self._fuse(target_hidden_states, successor_ids)
         rows = torch.arange(batch, device=input_ids.device)[:, None]
-        first = fused[rows, (anchors - 1).clamp_min(0)]
+        predecessor = (anchors - 1).clamp_min(0)
+        context, first = self._context_and_first(target_hidden_states, successor_ids, (rows, predecessor))
+        # Keep the original anchors for labels. Only the context boundary and slot RoPE move.
+        slot_starts = predecessor if self.config.layout == "predecessor" else anchors
         position_ids = torch.cat((
-            positions.expand(batch, -1), create_position_ids(anchors, self.block_size)
+            positions.expand(batch, -1), create_position_ids(slot_starts, self.block_size)
         ), dim=1)
         mask = create_dspark_attention_mask(
-            anchor_positions=anchors, block_keep_mask=keep, seq_len=length,
+            anchor_positions=slot_starts, block_keep_mask=keep, seq_len=length,
             block_size=self.block_size, device=input_ids.device,
         )
         output = self._run_layers(
-            noise_embedding=self._slot_inputs(first), target_hidden_states=self.hidden_norm(fused),
+            noise_embedding=self._slot_inputs(first), target_hidden_states=context,
             position_ids=position_ids, attention_mask=mask,
         )
         return output, anchors, keep
@@ -159,17 +172,28 @@ class Qwen3DMTP7Model(Qwen3SelectorModel):
         successor_ids = output_ids[:, cached + 1:start + 1]
         if successor_ids.size(1) != target_hidden_states.size(1) or not successor_ids.size(1):
             raise ValueError("Each new teacher row must have one committed successor")
-        fused = self._fuse(target_hidden_states, successor_ids)
+        context, first = self._context_and_first(target_hidden_states, successor_ids, (slice(None), slice(-1, None)))
+        block_positions = position_ids[:, cached:start + self.block_size]
+        attention_mask = None
+        if self.config.layout == "predecessor":
+            # Keep the last real K/V for the next round, but hide it during this proposal.
+            # Slot 0 reuses that row at its original position with the draft projections.
+            block_positions = torch.cat((position_ids[:, cached:start],
+                                         position_ids[:, start - 1:start - 1 + self.block_size]), dim=1)
+            attention_mask = context.new_zeros(1, 1, 1, start + self.block_size)
+            attention_mask[..., start - 1] = -torch.inf
         output = self._run_layers(
-            target_hidden_states=self.hidden_norm(fused),
-            noise_embedding=self._slot_inputs(fused[:, -1:]),
-            position_ids=position_ids[:, cached:start + self.block_size],
-            attention_mask=None, past_key_values=cache, use_cache=True, is_causal=False,
+            target_hidden_states=context,
+            noise_embedding=self._slot_inputs(first),
+            position_ids=block_positions,
+            attention_mask=attention_mask, past_key_values=cache, use_cache=True, is_causal=False,
         )
         cache.crop(start)
         return output
 
     def apply_resume_config(self, requested):
+        if resolve_layout(requested) != self.config.layout:
+            raise ValueError(f"Checkpoint uses DMTP7 layout {self.config.layout!r}. Use a new EXP_NAME to switch layouts.")
         if getattr(requested, "use_selector", False) != (self.selector is not None):
             raise ValueError("DMTP7 use_selector differs from the checkpoint. Use a new EXP_NAME to switch heads.")
         if self.selector is not None:

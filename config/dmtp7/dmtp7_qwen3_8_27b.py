@@ -22,6 +22,7 @@ model = dict(
     sandwich_norm=False,
     slot_input_norm=False,
     use_selector=False,
+    layout="original",
     selector_rank=256,
     top_k=16,
     selector_miss_policy="replace",
@@ -81,6 +82,9 @@ def finalize_cfg(cfg, default_exp_name=exp_name):
             exp_name += "_slot_input_norm"
         if cfg["model"].get("use_selector", False):
             exp_name += "_selector"
+        layout = cfg["model"].get("layout", "original")
+        if layout != "original":
+            exp_name += f"_{layout}"
         cfg["exp_name"] = exp_name
     logging_cfg["checkpoint_dir"] = os.path.join(
         BASE_CKPT_DIR,

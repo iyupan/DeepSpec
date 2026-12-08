@@ -8,6 +8,7 @@ from deepspec.trainer.dspark_trainer import Qwen3DSparkTrainer
 class Qwen3DMTP7Trainer(Qwen3DSparkTrainer):
     environment_options = {
         **draft_selector_environment_options("DMTP7"),
+        "DMTP7_LAYOUT": "model.layout",
         "DMTP7_USE_SELECTOR": "model.use_selector",
         "DMTP7_SELECTOR_RANK": "model.selector_rank",
     }

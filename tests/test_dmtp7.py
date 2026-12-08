@@ -379,8 +379,33 @@ class TestDMTP7(unittest.TestCase):
                 with self.subTest(sandwich_norm=sandwich, slot_input_norm=slot_norm):
                     self.check_training_blocks_match_incremental_sdpa(sandwich, slot_norm)
 
-    def check_training_blocks_match_incremental_sdpa(self, sandwich, slot_norm):
-        model, _, _ = tiny_model(sandwich_norm=sandwich, slot_input_norm=slot_norm)
+    @torch.inference_mode()
+    def test_layouts_match_reference_and_incremental_cache(self):
+        for layout in ("predecessor", "hidden"):
+            with self.subTest(layout=layout):
+                self.check_training_blocks_match_incremental_sdpa(False, False, layout)
+
+    def test_checkpoint_layout(self):
+        with self.assertRaisesRegex(ValueError, "layout"):
+            tiny_model(layout="typo")
+        original, _, _ = tiny_model()
+        del original.config.layout
+        for layout in ("hidden", "predecessor"):
+            model, _, _ = tiny_model(layout=layout)
+            with tempfile.TemporaryDirectory() as directory:
+                model.save_pretrained(directory)
+                restored = Qwen3DMTP7Model.from_pretrained(directory)
+            self.assertEqual(restored.config.layout, layout)
+            restored.apply_resume_config(model.config)
+            with self.assertRaisesRegex(ValueError, "layout"):
+                restored.apply_resume_config(original.config)
+        self.assertEqual(Qwen3DMTP7Model(original.config).config.layout, "original")
+        del original.config.layout
+        original.config.predecessor_slots = True
+        self.assertEqual(Qwen3DMTP7Model(original.config).config.layout, "predecessor")
+
+    def check_training_blocks_match_incremental_sdpa(self, sandwich, slot_norm, layout="original"):
+        model, _, _ = tiny_model(sandwich_norm=sandwich, slot_input_norm=slot_norm, layout=layout)
         model.eval()
         # Activate the filters so this checks convolution boundaries in both layouts.
         for layer in model.layers:
@@ -390,14 +415,32 @@ class TestDMTP7(unittest.TestCase):
         teacher = torch.randn(1, 24, 32)
         positions = torch.arange(31).unsqueeze(0)
         # Advance by 8, 3, and 1 tokens, matching full, partial, and zero acceptance.
-        anchors = torch.tensor([[3, 11, 14, 15]])
+        anchors = torch.tensor([[1, 9, 12, 13]])
         keep = torch.ones_like(anchors, dtype=torch.bool)
         with patch("deepspec.modeling.dmtp.qwen3.modeling.sample_anchor_positions", return_value=(anchors, keep)), torch.compiler.set_stance("force_eager"):
-            full, _, _ = model._training_blocks(ids, teacher, torch.ones_like(ids))
+            full, label_anchors, valid = model._training_blocks(ids, teacher, torch.ones_like(ids))
+        with patch.object(model, "_project_blocks") as project:
+            model._supervise_blocks(ids, torch.ones_like(ids), None, full, label_anchors, valid)
+        previous, labels = project.call_args.args[2:4]
+        steps = anchors[..., None] + torch.arange(model.block_size)
+        torch.testing.assert_close(previous, ids[0, steps])
+        torch.testing.assert_close(labels, ids[0, steps + 1])
         model.set_attn_implementation("sdpa")
         cache = DynamicCache()
         for block, start in enumerate(anchors[0].tolist()):
             cached = cache.get_seq_length()
+            # Form just the physically visible context and use explicit slot positions.
+            projected = model.fc(teacher[:, :start])
+            fused = model.prev_proj(torch.cat((model.prev_norm(projected),
+                model.emb_norm(model.embed_tokens(ids[:, 1:start + 1]))), dim=-1))
+            end = start - 1 if layout == "predecessor" else start
+            context = projected if layout == "hidden" else fused
+            reference = model._run_layers(
+                target_hidden_states=model.hidden_norm(context[:, :end]),
+                noise_embedding=model._slot_inputs(fused[:, -1:]),
+                position_ids=positions[:, :end + model.block_size],
+            )
+            torch.testing.assert_close(full[:, 7*block:7*(block+1)], reference, atol=2e-5, rtol=1e-4)
             actual = model.forward_draft_block(ids, positions, start, teacher[:, cached:start], cache)
             torch.testing.assert_close(actual, full[:, 7*block:7*(block+1)], atol=2e-5, rtol=1e-4)
             self.assertEqual(cache.get_seq_length(), start)
