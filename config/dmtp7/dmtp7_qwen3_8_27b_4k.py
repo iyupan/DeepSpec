@@ -23,6 +23,17 @@ model = dict(
     conv_group_size=64,
     sandwich_norm=False,
     slot_input_norm=False,
+    use_selector=False,
+    selector_rank=256,
+    top_k=16,
+    selector_miss_policy="replace",
+    position_weighting="fixed_exp",
+    loss_decay_gamma=4.0,
+    dpace_alpha=0.5,
+    draft_ce_weight=0.1,
+    draft_tv_weight=1.8,
+    selector_ce_weight=1.0,
+    selector_tv_weight=0.0,
     markov_rank=256,
     markov_head_type="vanilla",
     confidence_head_alpha=1.0,
@@ -71,6 +82,8 @@ def finalize_cfg(cfg, default_exp_name=exp_name):
             exp_name += "_sandwich"
         if cfg["model"].get("slot_input_norm", False):
             exp_name += "_slot_input_norm"
+        if cfg["model"].get("use_selector", False):
+            exp_name += "_selector"
         cfg["exp_name"] = exp_name
     logging_cfg["checkpoint_dir"] = os.path.join(
         BASE_CKPT_DIR,

@@ -108,6 +108,24 @@ DMTP7 recipes default to off. This flag can be combined with `DMTP_SANDWICH_NORM
 Enabling it appends `_slot_input_norm` to the default experiment name. When
 setting `EXP_NAME` explicitly, use a separate name for each architecture.
 
+Both DMTP7 recipes accept `DMTP7_USE_SELECTOR=1` to train and sample all seven slots
+with the DFlash2 top-K candidate selector. The default (`0`) uses the existing
+DMTP7 Markov and confidence heads and per-slot CE/TV weights. Selector mode uses
+four loss coefficients and appends `_selector` to the default experiment name.
+Use a separate `EXP_NAME` when switching modes with an explicit experiment name.
+
+```bash
+DMTP7_USE_SELECTOR=1 DMTP7_TOP_K=16 DMTP7_SELECTOR_RANK=256 \
+DMTP7_DRAFT_CE_WEIGHT=0.1 DMTP7_DRAFT_TV_WEIGHT=1.8 \
+DMTP7_SELECTOR_CE_WEIGHT=1.0 DMTP7_SELECTOR_TV_WEIGHT=0.0 \
+bash scripts/train/launch_parallel.sh --config config/dmtp7/dmtp7_qwen3_8_27b_4k.py
+```
+
+The example shows the selector-mode defaults. Draft CE/TV use the full vocabulary;
+selector CE/TV use the candidate set. `DMTP7_SELECTOR_MISS_POLICY` accepts
+`replace` (default) or `strict`. `DMTP7_POSITION_WEIGHTING` accepts `fixed_exp`
+(default, `DMTP7_LOSS_DECAY_GAMMA=4.0`) or `dpace` (`DMTP7_DPACE_ALPHA=0.5`).
+
 Evaluate the saved draft with `eval.py --target_name_or_path ... --draft_name_or_path ...`.
 See the [migration and validation record](./dev_record/2026-12-01-dmtp7-qwen3_8-27b.md).
 

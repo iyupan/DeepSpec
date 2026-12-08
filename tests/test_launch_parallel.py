@@ -66,6 +66,23 @@ class TestLaunchParallel(unittest.TestCase):
                 self.assertEqual(cfg.data.train_data_path, "/data/path with spaces/x=y.jsonl")
                 self.assertEqual((cfg.seed, cfg.model.dpace_alpha, cfg.logging.logging_steps), (77, 0.6, 2))
 
+    def test_dmtp7_selector_switch_and_weights(self):
+        env = {"DMTP7_USE_SELECTOR": "1", "DMTP7_SELECTOR_RANK": "64", "DMTP7_TOP_K": "8",
+               "DMTP7_DRAFT_CE_WEIGHT": "0.05", "DMTP7_DRAFT_TV_WEIGHT": "0.9",
+               "DMTP7_SELECTOR_CE_WEIGHT": "0.05", "DMTP7_SELECTOR_TV_WEIGHT": "0.9"}
+        for recipe in ("dmtp7_qwen3_8_27b", "dmtp7_qwen3_8_27b_4k"):
+            env["CONFIG_PATH"] = f"config/dmtp7/{recipe}.py"
+            cfg = self.launch("launch_parallel.sh", env)
+            self.assertTrue(cfg.model.use_selector)
+            self.assertTrue(cfg.exp_name.endswith("_selector"))
+            self.assertEqual((cfg.model.selector_rank, cfg.model.top_k), (64, 8))
+            self.assertEqual((cfg.model.draft_ce_weight, cfg.model.draft_tv_weight,
+                              cfg.model.selector_ce_weight, cfg.model.selector_tv_weight),
+                             (0.05, 0.9, 0.05, 0.9))
+            off = self.launch("launch_parallel.sh", env, "--opts", "model.use_selector=false")
+            self.assertFalse(off.model.use_selector)
+            self.assertFalse(off.exp_name.endswith("_selector"))
+
     def test_dmtp_environment_options(self):
         recipe = "config/dmtp/dmtp_qwen3_8_27b_4k.py"
         options = dict(draft_ce_weight=0, draft_tv_weight=0.4, selector_ce_weight=0.5,

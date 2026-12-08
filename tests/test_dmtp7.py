@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from transformers import DynamicCache, Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 from deepspec.eval.dspark.evaluator import Qwen3DMTP7Evaluator
+from deepspec.modeling.dflash2.loss import chunk_loss
 from deepspec.modeling.dmtp import Qwen3DMTP7Model
 from deepspec.modeling.dmtp.loss import compute_dmtp7_loss
 from deepspec.modeling.dmtp.qwen3.modeling import SlotConv
@@ -144,6 +145,68 @@ class TestDMTP7(unittest.TestCase):
         legacy = Qwen3DMTP7Model(disabled.config)
         legacy.load_state_dict(disabled.state_dict(), strict=True)
         torch.testing.assert_close(legacy._slot_inputs(first), disabled._slot_inputs(first))
+
+    def test_selector_trainer_seven_slots_and_proposal_after_reload(self):
+        model, args, _ = tiny_model(use_selector=True, top_k=4, selector_rank=8,
+                                    selector_tv_weight=0.35, loss_chunk_anchors=1)
+        self.assertIsNone(model.markov_head)
+        self.assertIsNone(model.confidence_head)
+        batch = dict(input_ids=torch.randint(47, (1, 18)), loss_mask=torch.ones(1, 18),
+                     target_hidden_states=torch.randn(1, 18, 32),
+                     target_last_hidden_states=torch.randn(1, 18, 16))
+        anchors = torch.tensor([[2, 8]])
+        trainer = object.__new__(load_config("config/dmtp7/dmtp7_qwen3_8_27b.py").train.trainer_cls)
+        trainer.model = trainer.draft_model = model
+        with patch("deepspec.modeling.dmtp.qwen3.modeling.sample_anchor_positions",
+                   return_value=(anchors, torch.ones_like(anchors, dtype=torch.bool))), torch.compiler.set_stance("force_eager"):
+            ids = batch["input_ids"]
+            hidden, _, _ = model._training_blocks(ids, batch["target_hidden_states"], batch["loss_mask"])
+            previous = anchors[..., None] + torch.arange(7)
+            terms, stats, _ = chunk_loss(model, hidden.reshape(1, 2, 7, 16),
+                                         batch["target_last_hidden_states"][0, previous], ids[0, previous],
+                                         ids[0, previous + 1], torch.ones_like(previous, dtype=torch.bool))
+            factors = terms.new_tensor([args.draft_ce_weight, args.draft_tv_weight,
+                                        args.selector_ce_weight, args.selector_tv_weight])
+            loss = trainer.run_batch(batch)
+            torch.testing.assert_close(loss, terms @ factors / stats[0])
+            loss.backward()
+            self.assertGreater(model.prev_proj.weight.grad.norm().item(), 0)
+            self.assertGreater(model.selector.projection.weight.grad.norm().item(), 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            restored = Qwen3DMTP7Model.from_pretrained(directory, attn_implementation="sdpa")
+        self.assertTrue(restored.config.use_selector)
+        hidden = torch.randn(1, 7, 16)
+        logits = restored.compute_logits(hidden)
+        previous = torch.tensor([3])
+        tokens, proposal = restored.sample_draft_tokens(logits, first_prev_token_ids=previous,
+                                                       hidden_states=hidden)
+        for slot in range(7):
+            candidates = logits[:, slot].topk(4).indices
+            scores = model.selector(logits[:, slot], hidden[:, slot], previous, candidates)
+            torch.testing.assert_close(proposal[:, slot].gather(-1, candidates), scores)
+            self.assertEqual(proposal[:, slot].isfinite().sum().item(), 4)
+            previous = tokens[:, slot]
+            torch.testing.assert_close(previous, candidates.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(-1))
+
+    def test_selector_resume_mode_and_loss_options(self):
+        original, _, _ = tiny_model(use_selector=True, selector_rank=4)
+        requested, _, _ = tiny_model(use_selector=True, selector_rank=4, top_k=8,
+                                     draft_tv_weight=0.4, selector_ce_weight=0.15,
+                                     selector_tv_weight=0.25, position_weighting="dpace")
+        legacy, _, _ = tiny_model()
+        del legacy.config.use_selector
+        with self.assertRaisesRegex(ValueError, "use_selector"):
+            legacy.apply_resume_config(requested.config)
+        with self.assertRaisesRegex(ValueError, "use_selector"):
+            original.apply_resume_config(legacy.config)
+        original.apply_resume_config(requested.config)
+        for key in ("selector_top_k", "draft_tv_weight", "selector_ce_weight", "selector_tv_weight", "position_weighting"):
+            self.assertEqual(getattr(original.config, key), getattr(requested.config, key))
+        requested.config.selector_rank = 8
+        with self.assertRaisesRegex(ValueError, "selector_rank"):
+            original.apply_resume_config(requested.config)
 
     def test_conv_boundaries_and_gradients(self):
         conv = SlotConv(SimpleNamespace(hidden_size=4, conv_kernel_size=3,

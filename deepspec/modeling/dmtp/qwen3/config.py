@@ -1,3 +1,4 @@
+from deepspec.modeling.dflash2.config import configure_selector
 from deepspec.modeling.dspark.qwen3.config import build_draft_config as build_dspark_config
 
 
@@ -8,11 +9,17 @@ def build_draft_config(target_config, model_args):
     config.cache_vocab_loss = model_args.get("cache_vocab_loss", False)
     config.conv_kernel_size = model_args.conv_kernel_size
     config.conv_group_size = model_args.conv_group_size
-    for name in ("sandwich_norm", "slot_input_norm"):
+    for name in ("sandwich_norm", "slot_input_norm", "use_selector"):
         enabled = model_args.get(name, False)
         if not isinstance(enabled, (bool, int)) or enabled not in (0, 1):
             raise ValueError(f"model.{name} must be true, false, 1 or 0")
         setattr(config, name, bool(enabled))
+    if config.use_selector:
+        config.markov_rank = 0
+        config.enable_confidence_head = False
+        config.confidence_head_with_markov = False
+        configure_selector(config, model_args)
+        return config
     if any(len(weights) != config.block_size for weights in (model_args.ce_weights, model_args.tv_weights)):
         raise ValueError("DMTP7 needs one CE and TV weight per slot")
     if sum(model_args.ce_weights) <= 0 or min(*model_args.ce_weights, *model_args.tv_weights) < 0:

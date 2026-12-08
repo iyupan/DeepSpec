@@ -6,10 +6,11 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
+from deepspec.modeling.dflash2.selector import CandidateSelector, Qwen3SelectorModel
 from deepspec.modeling.dspark.common import (
     create_dspark_attention_mask, create_position_ids, sample_anchor_positions,
 )
-from deepspec.modeling.dspark.qwen3.modeling import Qwen3DSparkDecoderLayer, Qwen3DSparkModel
+from deepspec.modeling.dspark.qwen3.modeling import Qwen3DSparkDecoderLayer
 
 
 class SlotConv(nn.Module):
@@ -73,13 +74,14 @@ class QwenDMTP7Layer(Qwen3DSparkDecoderLayer):
         return hidden_states + self.mlp_output_norm(update)
 
 
-class Qwen3DMTP7Model(Qwen3DSparkModel):
+class Qwen3DMTP7Model(Qwen3SelectorModel):
     decoder_layer_cls = QwenDMTP7Layer
     _no_split_modules = ["QwenDMTP7Layer"]
 
     def __init__(self, config):
         super().__init__(config)
         hidden = config.hidden_size
+        self.selector = CandidateSelector(config) if getattr(config, "use_selector", False) else None
         self.loss_chunk_anchors = getattr(config, "loss_chunk_anchors", 8)
         if self.loss_chunk_anchors < 1:
             raise ValueError("loss_chunk_anchors must be positive")
@@ -168,11 +170,17 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
         return output
 
     def apply_resume_config(self, requested):
+        if getattr(requested, "use_selector", False) != (self.selector is not None):
+            raise ValueError("DMTP7 use_selector differs from the checkpoint. Use a new EXP_NAME to switch heads.")
+        if self.selector is not None:
+            super().apply_resume_config(requested)
+            self.loss_chunk_anchors = requested.loss_chunk_anchors
         # A runtime memory/speed choice. Older checkpoints lack this field.
         self.config.cache_vocab_loss = getattr(requested, "cache_vocab_loss", False)
 
     def _align_target_hidden(self, target_last_hidden_states, target_pred_indices):
         if (getattr(self.config, "cache_vocab_loss", False)
+                and (self.selector is None or self.config.draft_tv_weight > 0)
                 and target_last_hidden_states.is_cuda
                 and target_last_hidden_states.dtype in (torch.bfloat16, torch.float16)
                 and 0 < target_pred_indices.numel() <= 4096
@@ -208,6 +216,9 @@ class Qwen3DMTP7Model(Qwen3DSparkModel):
     @torch.compiler.disable
     def _project_blocks(self, output_hidden_4d, aligned_target_hidden, prev_token_ids,
                         target_ids, eval_mask, block_keep_mask):
+        if self.selector is not None:
+            return super()._project_blocks(output_hidden_4d, aligned_target_hidden, prev_token_ids,
+                                           target_ids, eval_mask, block_keep_mask)
         cached = not torch.is_tensor(aligned_target_hidden)
         sums = 0
         for start in range(0, eval_mask.size(1), self.loss_chunk_anchors):

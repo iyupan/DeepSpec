@@ -1,9 +1,17 @@
+from deepspec.modeling.dflash2.loss import compute_loss as compute_selector_loss
 from deepspec.modeling.dmtp.loss import compute_dmtp7_loss
 from deepspec.modeling.dmtp.qwen3 import Qwen3DMTP7Model, build_draft_config
+from deepspec.trainer.dflash2_trainer import draft_selector_environment_options
 from deepspec.trainer.dspark_trainer import Qwen3DSparkTrainer
 
 
 class Qwen3DMTP7Trainer(Qwen3DSparkTrainer):
+    environment_options = {
+        **draft_selector_environment_options("DMTP7"),
+        "DMTP7_USE_SELECTOR": "model.use_selector",
+        "DMTP7_SELECTOR_RANK": "model.selector_rank",
+    }
+
     def build_models(self):
         model, tokenizer = super().build_models()
         if tokenizer.convert_tokens_to_ids("<|fim_pad|>") != model.mask_token_id:
@@ -29,5 +37,7 @@ class Qwen3DMTP7Trainer(Qwen3DSparkTrainer):
             input_ids=batch["input_ids"], target_hidden_states=batch["target_hidden_states"],
             loss_mask=batch["loss_mask"], target_last_hidden_states=batch["target_last_hidden_states"],
         )
+        if getattr(self.draft_model.config, "use_selector", False):
+            return compute_selector_loss(outputs, self.draft_model.config)
         model = self.args.model
         return compute_dmtp7_loss(outputs, model.ce_weights, model.tv_weights, model.confidence_head_alpha)

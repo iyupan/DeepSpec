@@ -16,20 +16,9 @@ LOSS_WEIGHTS = (
 def build_draft_config(target_config, model_args):
     config = build_qwen_config(target_config, model_args)
     config.architectures = ["Qwen3DFlash2Model"]
-    for name in (
-        *LOSS_WEIGHTS,
-        "position_weighting",
-        "dpace_alpha",
-        "loss_decay_gamma",
-        "selector_miss_policy",
-        "selector_rank",
-        "conv_kernel_size",
-        "conv_group_size",
-        "loss_chunk_anchors",
-    ):
-        setattr(config, name, model_args[name])
-    # HF reserves top_k for generation sampling; the selector width is architectural.
-    config.selector_top_k = model_args.top_k
+    config.conv_kernel_size = model_args.conv_kernel_size
+    config.conv_group_size = model_args.conv_group_size
+    config.loss_chunk_anchors = model_args.loss_chunk_anchors
     if config.markov_rank or config.enable_confidence_head:
         raise ValueError(
             "DFlash2 uses a candidate selector in place of the DSpark heads"
@@ -38,10 +27,26 @@ def build_draft_config(target_config, model_args):
         raise ValueError(
             "Expected at least one prediction slot and a kernel that fits the block"
         )
-    if not 1 <= config.selector_top_k <= config.vocab_size:
+    configure_selector(config, model_args)
+    return config
+
+
+def configure_selector(config, model_args):
+    for name in (
+        *LOSS_WEIGHTS,
+        "position_weighting",
+        "dpace_alpha",
+        "loss_decay_gamma",
+        "selector_miss_policy",
+        "selector_rank",
+    ):
+        setattr(config, name, model_args[name])
+    # HF reserves top_k for generation sampling; the selector width is architectural.
+    config.selector_top_k = model_args.top_k
+    if type(config.selector_top_k) is not int or not 1 <= config.selector_top_k <= config.vocab_size:
         raise ValueError("selector_top_k must be between 1 and vocab_size")
     for name in ("selector_rank", "loss_chunk_anchors", "num_anchors"):
-        if getattr(config, name) < 1:
+        if type(getattr(config, name)) is not int or getattr(config, name) < 1:
             raise ValueError(f"{name} must be positive")
     if config.selector_miss_policy not in ("strict", "replace"):
         raise ValueError("selector_miss_policy must be strict or replace")
@@ -58,4 +63,3 @@ def build_draft_config(target_config, model_args):
         raise ValueError(
             "Loss weights must be finite, nonnegative and at least one positive"
         )
-    return config
