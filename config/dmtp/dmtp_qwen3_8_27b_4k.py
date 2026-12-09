@@ -20,6 +20,7 @@ model = dict(
     loss_chunk_anchors=64,
     conv_kernel_size=2,
     conv_group_size=16,
+    slot_input_norm=False,
     markov_rank=0,
     confidence_head_alpha=0.0,
     selector_rank=256,
@@ -64,10 +65,13 @@ data = dict(
 )
 
 
-def finalize_cfg(cfg):
+def finalize_cfg(cfg, default_exp_name=exp_name):
     logging_cfg = dict(cfg["logging"])
     project = str(cfg["project_name"])
     experiment = str(cfg["exp_name"])
+    if experiment == default_exp_name and cfg["model"].get("slot_input_norm", False):
+        experiment += "_slot_input_norm"
+        cfg["exp_name"] = experiment
     logging_cfg["checkpoint_dir"] = os.path.join(BASE_CKPT_DIR, project, experiment)
     logging_cfg["tensorboard_dir"] = os.path.join(BASE_TB_DIR, project, experiment)
     cfg["logging"] = logging_cfg

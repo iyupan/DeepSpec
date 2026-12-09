@@ -105,6 +105,15 @@ class TestLaunchParallel(unittest.TestCase):
         self.assertEqual(cfg._origin_opts, [])
         cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, **env})
         self.assertEqual(cfg._origin_opts, [])
+        for dmtp_recipe in (recipe, "config/dmtp/dmtp_qwen3_8_27b_incoai_4k.py"):
+            base = self.launch("launch_parallel.sh", {"CONFIG_PATH": dmtp_recipe})
+            on = self.launch("launch_parallel.sh", {"CONFIG_PATH": dmtp_recipe, "DMTP_SLOT_INPUT_NORM": "1"})
+            self.assertTrue(on.model.slot_input_norm)
+            self.assertEqual(on.exp_name, base.exp_name + "_slot_input_norm")
+            off = self.launch("launch_parallel.sh", {"CONFIG_PATH": dmtp_recipe, "DMTP_SLOT_INPUT_NORM": "1"},
+                              "--opts", "model.slot_input_norm=false")
+            self.assertFalse(off.model.slot_input_norm)
+            self.assertEqual(off.exp_name, base.exp_name)
 
     def test_override_order_and_existing_key_validation(self):
         env = {"config_path": "unused.py", "DFLASH2_TOP_K": "8", "DEEPSPEC_OPT__MODEL__TOP_K": "12",

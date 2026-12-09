@@ -9,9 +9,16 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
     config.known_prefix_tokens = 2
     config.mtp_prefix_rank = 256
     config.architectures = ["QwenDMTPResidualModel"]
+    slot_input_norm = model_args.get("slot_input_norm", False)
+    if not isinstance(slot_input_norm, (bool, int)) or slot_input_norm not in (0, 1):
+        raise ValueError("model.slot_input_norm must be true, false, 1 or 0")
+    config.slot_input_norm = bool(slot_input_norm)
     saved = Qwen3Config.from_pretrained(resume_dir) if resume_dir else None
     if saved is not None and saved.architectures != config.architectures:
         raise ValueError("This checkpoint was created by a different draft architecture")
+    if saved is not None and bool(getattr(saved, "slot_input_norm", False)) != config.slot_input_norm:
+        raise ValueError("DMTP slot_input_norm differs from the checkpoint. "
+                         "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
     warm_start = model_args.get("draft_init_path")
     if saved is not None and bool(warm_start) != (saved.context_window is not None):
         raise ValueError("Checkpoint and recipe use different DMTP draft architectures. "

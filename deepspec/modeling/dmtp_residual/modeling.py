@@ -2,7 +2,7 @@
 
 import torch
 from torch import nn
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
 from deepspec.modeling.dflash2.modeling import Qwen3DFlash2Model
 from deepspec.modeling.dflash2.loss import token_ce, total_variation
@@ -57,14 +57,22 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
                 layer.self_attn.use_fp32_rotary = True
         config.mtp_prefix_activation = getattr(config, "mtp_prefix_activation", "none")
         self.mtp_prefix_conditioner = MTPPrefixConditioner(config)
+        self.slot_input_norm = (
+            Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            if getattr(config, "slot_input_norm", False) else nn.Identity()
+        )
         self.post_init()
         nn.init.zeros_(self.mtp_prefix_conditioner.up.weight)
+        if getattr(config, "slot_input_norm", False):
+            nn.init.constant_(self.slot_input_norm.weight, 0.002)
 
     def apply_resume_config(self, requested):
         for key in ("known_prefix_tokens", "mtp_prefix_rank", "mtp_prefix_activation", "context_window", "head_dim",
                     "num_attention_heads", "num_key_value_heads", "intermediate_size", "rope_parameters"):
             if getattr(self.config, key) != getattr(requested, key):
                 raise ValueError(f"DMTP checkpoint differs in {key}")
+        if getattr(self.config, "slot_input_norm", False) != getattr(requested, "slot_input_norm", False):
+            raise ValueError("DMTP checkpoint differs in slot_input_norm")
         super().apply_resume_config(requested)
 
     def _slot_inputs(self, input_ids, anchors, keep, mtp_hidden):
@@ -74,7 +82,8 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
         t1 = self.embed_tokens(input_ids[rows, next_pos].masked_fill(~keep, self.mask_token_id))
         t1 = t1 + self.mtp_prefix_conditioner(mtp_hidden)
         masks = self.embed_tokens.weight[self.mask_token_id].expand(*anchors.shape, self.block_size - 2, -1)
-        return torch.cat((a.unsqueeze(-2), t1.unsqueeze(-2), masks), dim=-2).flatten(1, 2)
+        slots = torch.cat((a.unsqueeze(-2), t1.unsqueeze(-2), masks), dim=-2).flatten(1, 2)
+        return self.slot_input_norm(slots)
 
     @torch.no_grad()
     def _record_native_step(self, hidden, teacher, labels, keep):
