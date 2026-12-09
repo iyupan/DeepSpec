@@ -14,7 +14,10 @@ from deepspec.trainer.dflash2_trainer import Qwen3DFlash2Trainer, draft_selector
 
 
 class QwenDMTPResidualTrainer(Qwen3DFlash2Trainer):
-    environment_options = draft_selector_environment_options("DMTP")
+    environment_options = {
+        **draft_selector_environment_options("DMTP"),
+        "DMTP_LAYOUT": "model.layout",
+    }
 
     def _build_draft_model(self, *, target_config, model_args):
         config = build_draft_config(target_config, model_args, resume_dir=self.resume_checkpoint_dir)

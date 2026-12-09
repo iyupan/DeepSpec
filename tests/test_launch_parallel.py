@@ -114,6 +114,15 @@ class TestLaunchParallel(unittest.TestCase):
                               "--opts", "model.slot_input_norm=false")
             self.assertFalse(off.model.slot_input_norm)
             self.assertEqual(off.exp_name, base.exp_name)
+        hidden = self.launch("launch_parallel.sh", {"CONFIG_PATH": recipe, "DMTP_LAYOUT": "hidden"})
+        self.assertEqual((hidden.model.layout, hidden.model.block_size), ("hidden", 7))
+        self.assertTrue(hidden.exp_name.endswith("_hidden"))
+        both = self.launch("launch_parallel.sh",
+                           {"CONFIG_PATH": recipe, "DMTP_LAYOUT": "hidden", "DMTP_SLOT_INPUT_NORM": "1"})
+        self.assertEqual((both.model.layout, both.model.block_size, both.model.slot_input_norm), ("hidden", 7, True))
+        self.assertTrue(both.exp_name.endswith("_slot_input_norm_hidden"))
+        dflash = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden"})
+        self.assertEqual(dflash._origin_opts, [])
 
     def test_override_order_and_existing_key_validation(self):
         env = {"config_path": "unused.py", "DFLASH2_TOP_K": "8", "DEEPSPEC_OPT__MODEL__TOP_K": "12",

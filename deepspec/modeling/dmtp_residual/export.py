@@ -53,6 +53,8 @@ def export_checkpoint(source, destination):
     config = Qwen3Config.from_pretrained(source)
     if config.architectures != ["QwenDMTPResidualModel"] or config.known_prefix_tokens != 2:
         raise ValueError("Expected a DeepSpec MTP-first DMTP checkpoint")
+    if getattr(config, "layout", "original") != "original":
+        raise ValueError("The SGLang DMTP 27B runtime only supports the original layout")
     if config.context_window is None:
         raise ValueError("The SGLang DMTP 27B adapter requires the IncoAI attention geometry "
                          "and 2048-token window. This full-prefix DeepSpec checkpoint is incompatible.")

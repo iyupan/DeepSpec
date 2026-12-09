@@ -41,8 +41,9 @@ class TestDMTPResidual(unittest.TestCase):
     def test_deepspec_recipe_and_shared_parameters_match_dflash2(self):
         ref = load_config("config/dflash2/dflash2_qwen3_8_27b_4k.py")
         cfg = load_config("config/dmtp/dmtp_qwen3_8_27b_4k.py")
+        self.assertEqual(cfg.model.layout, "original")
         self.assertFalse(cfg.model.slot_input_norm)
-        self.assertEqual({k: v for k, v in cfg.model.items() if k != "slot_input_norm"}, ref.model)
+        self.assertEqual({k: v for k, v in cfg.model.items() if k not in ("layout", "slot_input_norm")}, ref.model)
         self.assertEqual(cfg.data, ref.data)
         self.assertEqual(cfg.logging, ref.logging)
         self.assertEqual(cfg.seed, ref.seed)
@@ -313,3 +314,108 @@ class TestDMTPResidual(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "slot_input_norm"):
                 export_checkpoint(source, output)
             self.assertFalse(output.exists())
+
+    def test_hidden_layout_seven_slots_and_shared_projection(self):
+        recipe = "config/dmtp/dmtp_qwen3_8_27b_4k.py"
+        default = parse_opts_to_config([], load_config(recipe))
+        hidden_cfg = parse_opts_to_config(["model.layout=hidden"], load_config(recipe))
+        self.assertEqual((default.model.layout, default.model.block_size), ("original", 8))
+        self.assertEqual((hidden_cfg.model.layout, hidden_cfg.model.block_size), ("hidden", 7))
+        self.assertEqual(hidden_cfg.exp_name, default.exp_name + "_hidden")
+        both = parse_opts_to_config(["model.layout=hidden", "model.slot_input_norm=1"], load_config(recipe))
+        self.assertEqual(both.model.block_size, 7)
+        self.assertEqual(both.exp_name, default.exp_name + "_slot_input_norm_hidden")
+
+        base, opts = tiny_config()
+        invalid = opts.copy()
+        invalid.layout = "predecessor"
+        with self.assertRaises(ValueError):
+            build_dmtp_config(base, invalid)
+        warm = opts.copy()
+        warm.update(layout="hidden", block_size=7, draft_init_path="/unused")
+        with self.assertRaisesRegex(ValueError, "hidden layout"):
+            build_dmtp_config(base, warm)
+
+        torch.manual_seed(31)
+        opts_hidden = opts.copy()
+        opts_hidden.update(layout="hidden", block_size=7, slot_input_norm=True)
+        model = QwenDMTPResidualModel(build_dmtp_config(base, opts_hidden))
+        model.set_embedding_head_trainable(False)
+        self.assertEqual(model.first_prediction_slot, 1)
+        self.assertIsNone(model.mtp_prefix_conditioner)
+        self.assertEqual(tuple(model.prev_proj.weight.shape), (base.hidden_size, 2 * base.hidden_size))
+
+        ids = torch.arange(10)[None]
+        anchor, keep = torch.tensor([[2]]), torch.tensor([[True]])
+        mask = torch.ones_like(ids)
+        mask[:, 7] = 0
+        mtp = torch.randn(1, 10, base.hidden_size, requires_grad=True)
+        teacher = torch.randn(1, 10, base.hidden_size)
+        projected = model.fc(teacher)
+        actual = model._slot_inputs(ids, anchor, keep, mtp[:, 2:3], prev_projected=projected[:, 1:2])
+        self.assertEqual(tuple(actual.shape), (1, 7, base.hidden_size))
+        s0 = model.prev_proj(torch.cat((model.prev_norm(projected[:, 1:2]),
+                                        model.emb_norm(model.embed_tokens(ids[:, 2:3]))), dim=-1))
+        s1 = model.prev_proj(torch.cat((model.prev_norm(mtp[:, 2:3].detach()),
+                                        model.emb_norm(model.embed_tokens(ids[:, 3:4]))), dim=-1))
+        masks = model.embed_tokens.weight[model.mask_token_id].expand(1, 1, 5, base.hidden_size)
+        raw = torch.cat((s0.unsqueeze(-2), s1.unsqueeze(-2), masks), dim=-2).flatten(1, 2)
+        expected = F.rms_norm(raw, (base.hidden_size,), eps=model.config.rms_norm_eps) * 0.002
+        torch.testing.assert_close(actual, expected)
+        slot_rms = actual.square().mean(-1).sqrt()
+        torch.testing.assert_close(slot_rms, torch.full_like(slot_rms, 0.002), rtol=1e-4, atol=1e-5)
+
+        logged = []
+        with patch("deepspec.modeling.dmtp_residual.modeling.sample_anchor_positions", return_value=(anchor, keep)), \
+                patch.object(model, "_project_blocks", wraps=model._project_blocks) as project, \
+                patch("deepspec.modeling.dmtp_residual.modeling.add_metric", side_effect=lambda k, *a, **kw: logged.append(k)), \
+                patch("deepspec.modeling.dflash2.loss.add_metric", side_effect=lambda k, *a, **kw: logged.append(k)), \
+                torch.compiler.set_stance("force_eager"):
+            loss = compute_loss(model(ids, teacher, mask, teacher, mtp), model.config)
+            loss.backward()
+        out_4d, reference, previous, labels, valid, _ = project.call_args.args
+        self.assertEqual(tuple(out_4d.shape), (1, 1, 6, base.hidden_size))
+        torch.testing.assert_close(reference, teacher[:, None, 3:9])
+        self.assertEqual(previous.tolist(), [[[3, 4, 5, 6, 7, 8]]])
+        self.assertEqual(labels.tolist(), [[[4, 5, 6, 7, 8, 9]]])
+        self.assertEqual(valid.tolist(), [[[True, True, True, False, False, False]]])
+        for slot in range(1, 8):
+            self.assertIn(f"ce@{slot}", logged)
+        for slot in range(7):
+            self.assertIn(f"tv_loss@{slot}", logged)
+            self.assertIn(f"accept_rate@{slot}", logged)
+        for param in (model.prev_proj.weight, model.prev_norm.weight, model.emb_norm.weight,
+                      model.fc.weight, model.slot_input_norm.weight, model.selector.projection.weight,
+                      model.layers[0].self_attn.q_proj.weight):
+            self.assertGreater(param.grad.abs().sum().item(), 0)
+        self.assertIsNone(mtp.grad)
+        self.assertIsNone(model.embed_tokens.weight.grad)
+        self.assertIsNone(model.lm_head.weight.grad)
+
+        with tempfile.TemporaryDirectory() as temp:
+            model.save_pretrained(temp)
+            self.assertEqual(build_dmtp_config(base, opts_hidden, resume_dir=temp).layout, "hidden")
+            loaded = QwenDMTPResidualModel.from_pretrained(temp)
+            torch.testing.assert_close(
+                loaded._slot_inputs(ids, anchor, keep, mtp[:, 2:3], prev_projected=loaded.fc(teacher)[:, 1:2]),
+                model._slot_inputs(ids, anchor, keep, mtp[:, 2:3], prev_projected=model.fc(teacher)[:, 1:2]),
+            )
+            with self.assertRaisesRegex(ValueError, "layout"):
+                build_dmtp_config(base, opts, resume_dir=temp)
+            Path(temp, "training_state.rank0.pt").touch()
+            opts_orig_norm = opts.copy()
+            opts_orig_norm.slot_input_norm = True
+            original = QwenDMTPResidualModel(build_dmtp_config(base, opts_orig_norm))
+            with self.assertRaisesRegex(ValueError, "layout"):
+                load_resume_draft_model(resume_checkpoint_dir=temp, draft_model=original,
+                                        device="cpu", precision_dtype=torch.float32, global_rank=0)
+            with self.assertRaisesRegex(ValueError, "layout"):
+                export_checkpoint(Path(temp), Path(temp) / "serve")
+
+        # Legacy checkpoints without layout load cleanly as original.
+        original = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+        del original.config.layout
+        legacy = QwenDMTPResidualModel(original.config)
+        self.assertEqual(legacy.config.layout, "original")
+        self.assertEqual(legacy.first_prediction_slot, 2)
+        legacy.load_state_dict(original.state_dict(), strict=True)

@@ -10,6 +10,8 @@ from deepspec.modeling.dspark.common import create_dspark_attention_mask, create
 from deepspec.modeling.mtp.qwen3.modeling import NativeTextRotaryEmbedding
 from deepspec.utils.metrics import add_metric
 
+from .config import resolve_layout
+
 
 class DraftRotaryEmbedding(Qwen3RotaryEmbedding):
     def forward(self, x, positions):
@@ -50,23 +52,37 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
         return (loss_mask[:, :seq_len] > 0.5).unfold(1, 3, 1).all(dim=-1)
 
     def __init__(self, config):
+        config.layout = resolve_layout(config)
         super().__init__(config)
+        self.first_prediction_slot = 1 if config.layout == "hidden" else 2
         if config.context_window is not None:
             self.rotary_emb = DraftRotaryEmbedding(config)
             for layer in self.layers:
                 layer.self_attn.use_fp32_rotary = True
         config.mtp_prefix_activation = getattr(config, "mtp_prefix_activation", "none")
-        self.mtp_prefix_conditioner = MTPPrefixConditioner(config)
+        if config.layout == "hidden":
+            self.mtp_prefix_conditioner = None
+            self.prev_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.emb_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.prev_proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+        else:
+            self.mtp_prefix_conditioner = MTPPrefixConditioner(config)
+            self.prev_norm = None
+            self.emb_norm = None
+            self.prev_proj = None
         self.slot_input_norm = (
             Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if getattr(config, "slot_input_norm", False) else nn.Identity()
         )
         self.post_init()
-        nn.init.zeros_(self.mtp_prefix_conditioner.up.weight)
+        if self.mtp_prefix_conditioner is not None:
+            nn.init.zeros_(self.mtp_prefix_conditioner.up.weight)
         if getattr(config, "slot_input_norm", False):
             nn.init.constant_(self.slot_input_norm.weight, 0.002)
 
     def apply_resume_config(self, requested):
+        if resolve_layout(self.config) != resolve_layout(requested):
+            raise ValueError("DMTP checkpoint differs in layout")
         for key in ("known_prefix_tokens", "mtp_prefix_rank", "mtp_prefix_activation", "context_window", "head_dim",
                     "num_attention_heads", "num_key_value_heads", "intermediate_size", "rope_parameters"):
             if getattr(self.config, key) != getattr(requested, key):
@@ -75,13 +91,22 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
             raise ValueError("DMTP checkpoint differs in slot_input_norm")
         super().apply_resume_config(requested)
 
-    def _slot_inputs(self, input_ids, anchors, keep, mtp_hidden):
+    def _slot_inputs(self, input_ids, anchors, keep, mtp_hidden, prev_projected=None):
         rows = torch.arange(input_ids.size(0), device=input_ids.device)[:, None]
         next_pos = (anchors + 1).clamp_max(input_ids.size(1) - 1)
-        a = self.embed_tokens(input_ids[rows, anchors].masked_fill(~keep, self.mask_token_id))
-        t1 = self.embed_tokens(input_ids[rows, next_pos].masked_fill(~keep, self.mask_token_id))
-        t1 = t1 + self.mtp_prefix_conditioner(mtp_hidden)
+        a_ids = input_ids[rows, anchors].masked_fill(~keep, self.mask_token_id)
+        t1_ids = input_ids[rows, next_pos].masked_fill(~keep, self.mask_token_id)
         masks = self.embed_tokens.weight[self.mask_token_id].expand(*anchors.shape, self.block_size - 2, -1)
+        if self.config.layout == "hidden":
+            if prev_projected is None:
+                raise ValueError("DMTP hidden layout requires projected predecessor hidden states")
+            pair_hidden = torch.stack((prev_projected, mtp_hidden.detach()), dim=-2)
+            pair_emb = self.embed_tokens(torch.stack((a_ids, t1_ids), dim=-1))
+            fused = self.prev_proj(torch.cat((self.prev_norm(pair_hidden), self.emb_norm(pair_emb)), dim=-1))
+            slots = torch.cat((fused, masks), dim=-2).flatten(1, 2)
+            return self.slot_input_norm(slots)
+        a = self.embed_tokens(a_ids)
+        t1 = self.embed_tokens(t1_ids) + self.mtp_prefix_conditioner(mtp_hidden)
         slots = torch.cat((a.unsqueeze(-2), t1.unsqueeze(-2), masks), dim=-2).flatten(1, 2)
         return self.slot_input_norm(slots)
 
@@ -135,10 +160,24 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
             anchor_positions=anchors, block_keep_mask=keep, seq_len=length,
             block_size=self.block_size, context_window=self.config.context_window, device=input_ids.device,
         )
-        output = self._forward_backbone(
-            position_ids=torch.cat((pos.expand(batch, -1), create_position_ids(anchors, self.block_size)), 1),
-            attention_mask=mask, noise_embedding=self._slot_inputs(input_ids, anchors, keep, hidden),
-            target_hidden_states=target_hidden_states,
-        )
+        position_ids = torch.cat((pos.expand(batch, -1), create_position_ids(anchors, self.block_size)), 1)
+        if self.config.layout == "hidden":
+            projected = self.fc(target_hidden_states)
+            predecessor = (anchors - 1).clamp_min(0)
+            output = self._run_layers(
+                position_ids=position_ids,
+                attention_mask=mask,
+                noise_embedding=self._slot_inputs(
+                    input_ids, anchors, keep, hidden, prev_projected=projected[rows, predecessor],
+                ),
+                target_hidden_states=self.hidden_norm(projected),
+            )
+        else:
+            output = self._forward_backbone(
+                position_ids=position_ids,
+                attention_mask=mask,
+                noise_embedding=self._slot_inputs(input_ids, anchors, keep, hidden),
+                target_hidden_states=target_hidden_states,
+            )
         return self._supervise_blocks(input_ids, loss_mask, target_last_hidden_states,
                                       output, t1_pos, keep, sampler_mask=sampler_mask)
