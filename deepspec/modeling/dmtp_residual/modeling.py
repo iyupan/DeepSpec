@@ -79,6 +79,11 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
             nn.init.zeros_(self.mtp_prefix_conditioner.up.weight)
         if getattr(config, "slot_input_norm", False):
             nn.init.constant_(self.slot_input_norm.weight, 0.002)
+        if getattr(config, "sandwich_norm", False):
+            # Initial post-norm gains from the PanGu DMTP7 SFT recipe.
+            for layer in self.layers:
+                nn.init.constant_(layer.attention_output_norm.weight, 0.04364)
+                nn.init.constant_(layer.mlp_output_norm.weight, 0.03086)
 
     def apply_resume_config(self, requested):
         if resolve_layout(self.config) != resolve_layout(requested):
@@ -87,8 +92,9 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
                     "num_attention_heads", "num_key_value_heads", "intermediate_size", "rope_parameters"):
             if getattr(self.config, key) != getattr(requested, key):
                 raise ValueError(f"DMTP checkpoint differs in {key}")
-        if getattr(self.config, "slot_input_norm", False) != getattr(requested, "slot_input_norm", False):
-            raise ValueError("DMTP checkpoint differs in slot_input_norm")
+        for key in ("sandwich_norm", "slot_input_norm"):
+            if getattr(self.config, key, False) != getattr(requested, key, False):
+                raise ValueError(f"DMTP checkpoint differs in {key}")
         super().apply_resume_config(requested)
 
     def _slot_inputs(self, input_ids, anchors, keep, mtp_hidden, prev_projected=None):

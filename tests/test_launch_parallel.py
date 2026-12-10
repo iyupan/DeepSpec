@@ -121,6 +121,18 @@ class TestLaunchParallel(unittest.TestCase):
                            {"CONFIG_PATH": recipe, "DMTP_LAYOUT": "hidden", "DMTP_SLOT_INPUT_NORM": "1"})
         self.assertEqual((both.model.layout, both.model.block_size, both.model.slot_input_norm), ("hidden", 7, True))
         self.assertTrue(both.exp_name.endswith("_slot_input_norm_hidden"))
+        sandwich = self.launch(
+            "launch_parallel.sh",
+            {"CONFIG_PATH": recipe, "DMTP_SANDWICH_NORM": "1", "DMTP_SLOT_INPUT_NORM": "1", "DMTP_LAYOUT": "hidden"},
+        )
+        self.assertTrue(sandwich.model.sandwich_norm)
+        self.assertTrue(sandwich.exp_name.endswith("_sandwich_slot_input_norm_hidden"))
+        sandwich_off = self.launch(
+            "launch_parallel.sh",
+            {"CONFIG_PATH": recipe, "DMTP_SANDWICH_NORM": "1"},
+            "--opts", "model.sandwich_norm=false",
+        )
+        self.assertFalse(sandwich_off.model.sandwich_norm)
         dflash = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden"})
         self.assertEqual(dflash._origin_opts, [])
 

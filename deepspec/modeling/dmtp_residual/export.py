@@ -60,6 +60,8 @@ def export_checkpoint(source, destination):
                          "and 2048-token window. This full-prefix DeepSpec checkpoint is incompatible.")
     if getattr(config, "mtp_prefix_activation", "none") != "none":
         raise ValueError("The IncoAI 27B runtime requires a linear T1 residual")
+    if getattr(config, "sandwich_norm", False):
+        raise ValueError("The SGLang DMTP 27B runtime does not support sandwich_norm")
     if getattr(config, "slot_input_norm", False):
         raise ValueError("The SGLang DMTP 27B runtime does not support slot_input_norm")
     with torch.device("meta"):

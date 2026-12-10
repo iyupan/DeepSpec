@@ -22,6 +22,7 @@ model = dict(
     conv_kernel_size=2,
     conv_group_size=16,
     layout="original",
+    sandwich_norm=False,
     slot_input_norm=False,
     markov_rank=0,
     confidence_head_alpha=0.0,
@@ -75,6 +76,8 @@ def finalize_cfg(cfg, default_exp_name=exp_name):
     if layout == "hidden" and cfg["model"].get("block_size") == 8:
         cfg["model"]["block_size"] = 7
     if experiment == default_exp_name:
+        if cfg["model"].get("sandwich_norm", False):
+            experiment += "_sandwich"
         if cfg["model"].get("slot_input_norm", False):
             experiment += "_slot_input_norm"
         if layout != "original":

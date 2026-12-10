@@ -42,8 +42,12 @@ class TestDMTPResidual(unittest.TestCase):
         ref = load_config("config/dflash2/dflash2_qwen3_8_27b_4k.py")
         cfg = load_config("config/dmtp/dmtp_qwen3_8_27b_4k.py")
         self.assertEqual(cfg.model.layout, "original")
+        self.assertFalse(cfg.model.sandwich_norm)
         self.assertFalse(cfg.model.slot_input_norm)
-        self.assertEqual({k: v for k, v in cfg.model.items() if k not in ("layout", "slot_input_norm")}, ref.model)
+        self.assertEqual(
+            {k: v for k, v in cfg.model.items() if k not in ("layout", "sandwich_norm", "slot_input_norm")},
+            ref.model,
+        )
         self.assertEqual(cfg.data, ref.data)
         self.assertEqual(cfg.logging, ref.logging)
         self.assertEqual(cfg.seed, ref.seed)
@@ -419,3 +423,85 @@ class TestDMTPResidual(unittest.TestCase):
         self.assertEqual(legacy.config.layout, "original")
         self.assertEqual(legacy.first_prediction_slot, 2)
         legacy.load_state_dict(original.state_dict(), strict=True)
+
+    def test_sandwich_norm(self):
+        for recipe in ("config/dmtp/dmtp_qwen3_8_27b_4k.py", "config/dmtp/dmtp_qwen3_8_27b_incoai_4k.py"):
+            default = parse_opts_to_config([], load_config(recipe))
+            on = parse_opts_to_config(["model.sandwich_norm=1"], load_config(recipe))
+            self.assertFalse(default.model.sandwich_norm)
+            self.assertTrue(on.model.sandwich_norm)
+            self.assertEqual(on.exp_name, default.exp_name + "_sandwich")
+            all_on = parse_opts_to_config(
+                ["model.sandwich_norm=true", "model.slot_input_norm=1", "model.layout=hidden"],
+                load_config(recipe),
+            )
+            self.assertEqual(all_on.exp_name, default.exp_name + "_sandwich_slot_input_norm_hidden")
+            self.assertEqual(all_on.model.block_size, 7)
+
+        base, opts = tiny_config()
+        invalid = opts.copy()
+        invalid.sandwich_norm = "invalid"
+        with self.assertRaises(ValueError):
+            build_dmtp_config(base, invalid)
+
+        ids = torch.arange(10)[None]
+        anchor, keep = torch.tensor([[2]]), torch.tensor([[True]])
+        mask = torch.ones_like(ids)
+        mtp = torch.randn(1, 10, base.hidden_size)
+        teacher = torch.randn_like(mtp)
+        for layout, block_size in (("original", 8), ("hidden", 7)):
+            with self.subTest(layout=layout):
+                torch.manual_seed(41)
+                cur = opts.copy()
+                cur.update(layout=layout, block_size=block_size, sandwich_norm=True, slot_input_norm=True)
+                model = QwenDMTPResidualModel(build_dmtp_config(base, cur))
+                model.set_embedding_head_trainable(False)
+                layer = model.layers[0]
+                torch.testing.assert_close(layer.attention_output_norm.weight, torch.full((base.hidden_size,), 0.04364))
+                torch.testing.assert_close(layer.mlp_output_norm.weight, torch.full((base.hidden_size,), 0.03086))
+                with patch("deepspec.modeling.dmtp_residual.modeling.sample_anchor_positions",
+                           return_value=(anchor, keep)), torch.compiler.set_stance("force_eager"):
+                    loss = compute_loss(model(ids, teacher, mask, teacher, mtp), model.config)
+                    loss.backward()
+                self.assertGreater(layer.attention_output_norm.weight.grad.abs().sum().item(), 0)
+                self.assertGreater(layer.mlp_output_norm.weight.grad.abs().sum().item(), 0)
+                self.assertGreater(model.slot_input_norm.weight.grad.abs().sum().item(), 0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            cur = opts.copy()
+            cur.sandwich_norm = True
+            model = QwenDMTPResidualModel(build_dmtp_config(base, cur))
+            with torch.no_grad():
+                model.layers[0].attention_output_norm.weight.fill_(0.09)
+                model.layers[0].mlp_output_norm.weight.fill_(0.07)
+            model.save_pretrained(temp)
+            self.assertTrue(build_dmtp_config(base, cur, resume_dir=temp).sandwich_norm)
+            loaded = QwenDMTPResidualModel.from_pretrained(temp)
+            torch.testing.assert_close(loaded.layers[0].attention_output_norm.weight,
+                                       model.layers[0].attention_output_norm.weight)
+            torch.testing.assert_close(loaded.layers[0].mlp_output_norm.weight,
+                                       model.layers[0].mlp_output_norm.weight)
+            with self.assertRaisesRegex(ValueError, "sandwich_norm"):
+                build_dmtp_config(base, opts, resume_dir=temp)
+            Path(temp, "training_state.rank0.pt").touch()
+            disabled = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+            with self.assertRaisesRegex(ValueError, "sandwich_norm"):
+                load_resume_draft_model(resume_checkpoint_dir=temp, draft_model=disabled,
+                                        device="cpu", precision_dtype=torch.float32, global_rank=0)
+
+        # Legacy checkpoints lacking sandwich_norm stay compatible when disabled.
+        disabled = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+        del disabled.config.sandwich_norm
+        legacy = QwenDMTPResidualModel(disabled.config)
+        legacy.load_state_dict(disabled.state_dict(), strict=True)
+
+        # SGLang export rejects checkpoints with sandwich_norm enabled.
+        incoai = tiny()
+        incoai.config.sandwich_norm = True
+        incoai = QwenDMTPResidualModel(incoai.config)
+        with tempfile.TemporaryDirectory() as temp:
+            source, output = Path(temp) / "train", Path(temp) / "serve"
+            incoai.save_pretrained(source)
+            with self.assertRaisesRegex(ValueError, "sandwich_norm"):
+                export_checkpoint(source, output)
+            self.assertFalse(output.exists())

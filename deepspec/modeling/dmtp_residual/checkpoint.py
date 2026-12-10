@@ -21,7 +21,9 @@ def runtime_name(name):
 @torch.no_grad()
 def load_dflash2_weights(model, source):
     params = {runtime_name(name): param for name, param in model.named_parameters()
-              if name not in SHARED and not name.startswith(("mtp_prefix_conditioner.", "slot_input_norm."))}
+              if name not in SHARED
+              and not name.startswith(("mtp_prefix_conditioner.", "slot_input_norm."))
+              and not name.endswith((".attention_output_norm.weight", ".mlp_output_norm.weight"))}
     with safe_open(cached_file(source, SAFE_WEIGHTS_NAME), framework="pt") as weights:
         keys = set(weights.keys())
         if keys != params.keys():

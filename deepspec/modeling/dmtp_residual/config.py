@@ -18,19 +18,21 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
     config.architectures = ["QwenDMTPResidualModel"]
     config.layout = model_args.get("layout", "original")
     resolve_layout(config)
-    slot_input_norm = model_args.get("slot_input_norm", False)
-    if not isinstance(slot_input_norm, (bool, int)) or slot_input_norm not in (0, 1):
-        raise ValueError("model.slot_input_norm must be true, false, 1 or 0")
-    config.slot_input_norm = bool(slot_input_norm)
+    for name in ("sandwich_norm", "slot_input_norm"):
+        enabled = model_args.get(name, False)
+        if not isinstance(enabled, (bool, int)) or enabled not in (0, 1):
+            raise ValueError(f"model.{name} must be true, false, 1 or 0")
+        setattr(config, name, bool(enabled))
     saved = Qwen3Config.from_pretrained(resume_dir) if resume_dir else None
     if saved is not None and saved.architectures != config.architectures:
         raise ValueError("This checkpoint was created by a different draft architecture")
     if saved is not None and resolve_layout(saved) != config.layout:
         raise ValueError("DMTP layout differs from the checkpoint. "
                          "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
-    if saved is not None and bool(getattr(saved, "slot_input_norm", False)) != config.slot_input_norm:
-        raise ValueError("DMTP slot_input_norm differs from the checkpoint. "
-                         "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
+    for name in ("sandwich_norm", "slot_input_norm"):
+        if saved is not None and bool(getattr(saved, name, False)) != getattr(config, name):
+            raise ValueError(f"DMTP {name} differs from the checkpoint. "
+                             "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
     warm_start = model_args.get("draft_init_path")
     if warm_start and config.layout != "original":
         raise ValueError("DMTP hidden layout does not support warm-starting from an 8-slot DFlash2 checkpoint")
