@@ -146,8 +146,28 @@ class TestLaunchParallel(unittest.TestCase):
         )
         self.assertIsNone(swa_off.model.context_window)
         self.assertFalse("_swa" in swa_off.exp_name)
-        dflash = self.launch("launch_parallel.sh",
-                             {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden", "DMTP_CONTEXT_WINDOW": "1024"})
+        shared = self.launch(
+            "launch_parallel.sh",
+            {
+                "CONFIG_PATH": recipe,
+                "DMTP_SHARED_CONTEXT_KV": "1",
+                "DMTP_CONTEXT_WINDOW": "128",
+                "DMTP_LAYOUT": "hidden",
+                "DMTP_SLOT_INPUT_NORM": "1",
+                "DMTP_SANDWICH_NORM": "1",
+            },
+        )
+        self.assertTrue(shared.model.shared_context_kv)
+        self.assertTrue(shared.exp_name.endswith("_sandwich_slot_input_norm_hidden_swa128_shared_kv"))
+        dflash = self.launch(
+            "launch_parallel.sh",
+            {
+                "CONFIG_PATH": RECIPE,
+                "DMTP_LAYOUT": "hidden",
+                "DMTP_CONTEXT_WINDOW": "1024",
+                "DMTP_SHARED_CONTEXT_KV": "1",
+            },
+        )
         self.assertEqual(dflash._origin_opts, [])
 
     def test_override_order_and_existing_key_validation(self):

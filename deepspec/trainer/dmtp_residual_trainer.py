@@ -18,6 +18,7 @@ class QwenDMTPResidualTrainer(Qwen3DFlash2Trainer):
         **draft_selector_environment_options("DMTP"),
         "DMTP_LAYOUT": "model.layout",
         "DMTP_CONTEXT_WINDOW": "model.context_window",
+        "DMTP_SHARED_CONTEXT_KV": "model.shared_context_kv",
     }
 
     def _build_draft_model(self, *, target_config, model_args):

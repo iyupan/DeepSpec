@@ -92,7 +92,7 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
                     "num_attention_heads", "num_key_value_heads", "intermediate_size", "rope_parameters"):
             if getattr(self.config, key) != getattr(requested, key):
                 raise ValueError(f"DMTP checkpoint differs in {key}")
-        for key in ("sandwich_norm", "slot_input_norm"):
+        for key in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
             if getattr(self.config, key, False) != getattr(requested, key, False):
                 raise ValueError(f"DMTP checkpoint differs in {key}")
         super().apply_resume_config(requested)

@@ -21,7 +21,7 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
     config.architectures = ["QwenDMTPResidualModel"]
     config.layout = model_args.get("layout", "original")
     resolve_layout(config)
-    for name in ("sandwich_norm", "slot_input_norm"):
+    for name in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
         enabled = model_args.get(name, False)
         if not isinstance(enabled, (bool, int)) or enabled not in (0, 1):
             raise ValueError(f"model.{name} must be true, false, 1 or 0")
@@ -32,13 +32,15 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
     if saved is not None and resolve_layout(saved) != config.layout:
         raise ValueError("DMTP layout differs from the checkpoint. "
                          "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
-    for name in ("sandwich_norm", "slot_input_norm"):
+    for name in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
         if saved is not None and bool(getattr(saved, name, False)) != getattr(config, name):
             raise ValueError(f"DMTP {name} differs from the checkpoint. "
                              "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
     warm_start = model_args.get("draft_init_path")
     if warm_start and config.layout != "original":
         raise ValueError("DMTP hidden layout does not support warm-starting from an 8-slot DFlash2 checkpoint")
+    if warm_start and config.shared_context_kv:
+        raise ValueError("DMTP shared_context_kv does not support warm-starting from a DFlash2 checkpoint")
     if warm_start and config.context_window not in (None, 2048):
         raise ValueError("The IncoAI warm-start recipe requires context_window=2048")
     if saved is not None:

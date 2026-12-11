@@ -42,6 +42,7 @@ class TestDMTPResidual(unittest.TestCase):
         ref = load_config("config/dflash2/dflash2_qwen3_8_27b_4k.py")
         cfg = load_config("config/dmtp/dmtp_qwen3_8_27b_4k.py")
         self.assertIsNone(cfg.model.context_window)
+        self.assertFalse(cfg.model.shared_context_kv)
         self.assertEqual(cfg.model.layout, "original")
         self.assertFalse(cfg.model.sandwich_norm)
         self.assertFalse(cfg.model.slot_input_norm)
@@ -49,7 +50,7 @@ class TestDMTPResidual(unittest.TestCase):
             {
                 k: v
                 for k, v in cfg.model.items()
-                if k not in ("context_window", "layout", "sandwich_norm", "slot_input_norm")
+                if k not in ("context_window", "shared_context_kv", "layout", "sandwich_norm", "slot_input_norm")
             },
             ref.model,
         )
@@ -614,3 +615,124 @@ class TestDMTPResidual(unittest.TestCase):
                     draft_model=QwenDMTPResidualModel(build_dmtp_config(base, other)),
                     device="cpu", precision_dtype=torch.float32, global_rank=0,
                 )
+
+    def test_shared_context_kv(self):
+        recipe = "config/dmtp/dmtp_qwen3_8_27b_4k.py"
+        default = parse_opts_to_config([], load_config(recipe))
+        shared_cfg = parse_opts_to_config(["model.shared_context_kv=1"], load_config(recipe))
+        self.assertFalse(default.model.shared_context_kv)
+        self.assertTrue(shared_cfg.model.shared_context_kv)
+        self.assertEqual(shared_cfg.exp_name, default.exp_name + "_shared_kv")
+        combo = parse_opts_to_config(
+            [
+                "model.sandwich_norm=1", "model.slot_input_norm=1",
+                "model.layout=hidden", "model.context_window=128", "model.shared_context_kv=true",
+            ],
+            load_config(recipe),
+        )
+        self.assertEqual(combo.exp_name, default.exp_name + "_sandwich_slot_input_norm_hidden_swa128_shared_kv")
+
+        base, opts = tiny_config()
+        invalid = opts.copy()
+        invalid.shared_context_kv = "invalid"
+        with self.assertRaises(ValueError):
+            build_dmtp_config(base, invalid)
+        warm = opts.copy()
+        warm.update(draft_init_path="/unused", shared_context_kv=True)
+        with self.assertRaisesRegex(ValueError, "shared_context_kv"):
+            build_dmtp_config(base, warm)
+
+        # For a 1-layer model, shared_context_kv must match independent context KV identically.
+        ids = torch.arange(20)[None]
+        anchor, keep = torch.tensor([[12]]), torch.tensor([[True]])
+        mask = torch.ones_like(ids)
+        teacher = torch.randn(1, 20, base.hidden_size)
+        mtp = torch.randn_like(teacher)
+        for layout, block_size, window in (("original", 8, None), ("hidden", 7, 8)):
+            with self.subTest(one_layer_layout=layout, window=window):
+                cur_off = opts.copy()
+                cur_off.update(layout=layout, block_size=block_size, context_window=window,
+                               slot_input_norm=True, sandwich_norm=True, shared_context_kv=False)
+                cur_on = cur_off.copy()
+                cur_on.shared_context_kv = True
+                torch.manual_seed(67)
+                m_off = QwenDMTPResidualModel(build_dmtp_config(base, cur_off))
+                m_off.set_embedding_head_trainable(False)
+                torch.manual_seed(67)
+                m_on = QwenDMTPResidualModel(build_dmtp_config(base, cur_on))
+                m_on.set_embedding_head_trainable(False)
+                with patch("deepspec.modeling.dmtp_residual.modeling.sample_anchor_positions",
+                           return_value=(anchor, keep)), torch.compiler.set_stance("force_eager"):
+                    loss_off = compute_loss(m_off(ids, teacher, mask, teacher, mtp), m_off.config)
+                    loss_off.backward()
+                    loss_on = compute_loss(m_on(ids, teacher, mask, teacher, mtp), m_on.config)
+                    loss_on.backward()
+                torch.testing.assert_close(loss_on, loss_off, rtol=1e-5, atol=1e-5)
+                for (name, p_off), (_, p_on) in zip(m_off.named_parameters(), m_on.named_parameters()):
+                    if p_off.grad is not None:
+                        torch.testing.assert_close(p_on.grad, p_off.grad, rtol=1e-5, atol=1e-5, msg=name)
+
+        # Multi-layer test: Layer 1 reuses Layer 0's context K/V (never projects context length 20),
+        # while still training its own k_proj/v_proj/k_norm on the 7 draft slots.
+        cur2 = opts.copy()
+        cur2.update(num_draft_layers=2, layout="hidden", block_size=7, context_window=8,
+                    slot_input_norm=True, sandwich_norm=True, shared_context_kv=True)
+        torch.manual_seed(71)
+        m2 = QwenDMTPResidualModel(build_dmtp_config(base, cur2))
+        m2.set_embedding_head_trainable(False)
+        k1_shapes, v1_shapes = [], []
+        h_k1 = m2.layers[1].self_attn.k_proj.register_forward_pre_hook(
+            lambda _mod, args: k1_shapes.append(tuple(args[0].shape))
+        )
+        h_v1 = m2.layers[1].self_attn.v_proj.register_forward_pre_hook(
+            lambda _mod, args: v1_shapes.append(tuple(args[0].shape))
+        )
+        try:
+            with patch("deepspec.modeling.dmtp_residual.modeling.sample_anchor_positions",
+                       return_value=(anchor, keep)), \
+                    torch.compiler.set_stance("force_eager"):
+                loss = compute_loss(m2(ids, teacher, mask, teacher, mtp), m2.config)
+                loss.backward()
+        finally:
+            h_k1.remove()
+            h_v1.remove()
+        self.assertEqual(k1_shapes, [(1, 7, base.hidden_size)])
+        self.assertEqual(v1_shapes, [(1, 7, base.hidden_size)])
+        for idx in (0, 1):
+            attn = m2.layers[idx].self_attn
+            for p in (attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.k_norm.weight):
+                self.assertGreater(p.grad.abs().sum().item(), 0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            m2.save_pretrained(temp)
+            self.assertTrue(build_dmtp_config(base, cur2, resume_dir=temp).shared_context_kv)
+            loaded = QwenDMTPResidualModel.from_pretrained(temp)
+            self.assertTrue(loaded.config.shared_context_kv)
+            cur2_off = cur2.copy()
+            cur2_off.shared_context_kv = False
+            with self.assertRaisesRegex(ValueError, "shared_context_kv"):
+                build_dmtp_config(base, cur2_off, resume_dir=temp)
+            Path(temp, "training_state.rank0.pt").touch()
+            with self.assertRaisesRegex(ValueError, "shared_context_kv"):
+                load_resume_draft_model(
+                    resume_checkpoint_dir=temp,
+                    draft_model=QwenDMTPResidualModel(build_dmtp_config(base, cur2_off)),
+                    device="cpu", precision_dtype=torch.float32, global_rank=0,
+                )
+
+        # Legacy checkpoints lacking shared_context_kv stay compatible when disabled.
+        disabled = QwenDMTPResidualModel(build_dmtp_config(base, opts))
+        del disabled.config.shared_context_kv
+        legacy = QwenDMTPResidualModel(disabled.config)
+        legacy.load_state_dict(disabled.state_dict(), strict=True)
+
+        # SGLang export rejects shared_context_kv checkpoints.
+        incoai = tiny()
+        incoai.config.shared_context_kv = True
+        incoai = QwenDMTPResidualModel(incoai.config)
+        with tempfile.TemporaryDirectory() as temp:
+            source, output = Path(temp) / "train", Path(temp) / "serve"
+            incoai.save_pretrained(source)
+            with self.assertRaisesRegex(ValueError, "shared_context_kv"):
+                export_checkpoint(source, output)
+            self.assertFalse(output.exists())

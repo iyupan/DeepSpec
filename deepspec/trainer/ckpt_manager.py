@@ -77,7 +77,7 @@ def load_resume_draft_model(
         dtype=precision_dtype,
         attn_implementation=str(draft_model.config._attn_implementation),
     )
-    for name in ("sandwich_norm", "slot_input_norm"):
+    for name in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
         if getattr(draft_model.config, name, False) != getattr(resumed_model.config, name, False):
             raise ValueError(
                 f"DMTP {name} differs from the checkpoint. Use a new EXP_NAME "
