@@ -133,7 +133,21 @@ class TestLaunchParallel(unittest.TestCase):
             "--opts", "model.sandwich_norm=false",
         )
         self.assertFalse(sandwich_off.model.sandwich_norm)
-        dflash = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden"})
+        swa = self.launch(
+            "launch_parallel.sh",
+            {"CONFIG_PATH": recipe, "DMTP_CONTEXT_WINDOW": "1024", "DMTP_LAYOUT": "hidden"},
+        )
+        self.assertEqual((swa.model.context_window, swa.model.layout, swa.model.block_size), (1024, "hidden", 7))
+        self.assertTrue(swa.exp_name.endswith("_hidden_swa1024"))
+        swa_off = self.launch(
+            "launch_parallel.sh",
+            {"CONFIG_PATH": recipe, "DMTP_CONTEXT_WINDOW": "1024"},
+            "--opts", "model.context_window=null",
+        )
+        self.assertIsNone(swa_off.model.context_window)
+        self.assertFalse("_swa" in swa_off.exp_name)
+        dflash = self.launch("launch_parallel.sh",
+                             {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden", "DMTP_CONTEXT_WINDOW": "1024"})
         self.assertEqual(dflash._origin_opts, [])
 
     def test_override_order_and_existing_key_validation(self):

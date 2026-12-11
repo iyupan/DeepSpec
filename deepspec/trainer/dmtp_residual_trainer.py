@@ -17,6 +17,7 @@ class QwenDMTPResidualTrainer(Qwen3DFlash2Trainer):
     environment_options = {
         **draft_selector_environment_options("DMTP"),
         "DMTP_LAYOUT": "model.layout",
+        "DMTP_CONTEXT_WINDOW": "model.context_window",
     }
 
     def _build_draft_model(self, *, target_config, model_args):

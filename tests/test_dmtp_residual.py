@@ -41,11 +41,16 @@ class TestDMTPResidual(unittest.TestCase):
     def test_deepspec_recipe_and_shared_parameters_match_dflash2(self):
         ref = load_config("config/dflash2/dflash2_qwen3_8_27b_4k.py")
         cfg = load_config("config/dmtp/dmtp_qwen3_8_27b_4k.py")
+        self.assertIsNone(cfg.model.context_window)
         self.assertEqual(cfg.model.layout, "original")
         self.assertFalse(cfg.model.sandwich_norm)
         self.assertFalse(cfg.model.slot_input_norm)
         self.assertEqual(
-            {k: v for k, v in cfg.model.items() if k not in ("layout", "sandwich_norm", "slot_input_norm")},
+            {
+                k: v
+                for k, v in cfg.model.items()
+                if k not in ("context_window", "layout", "sandwich_norm", "slot_input_norm")
+            },
             ref.model,
         )
         self.assertEqual(cfg.data, ref.data)
@@ -505,3 +510,107 @@ class TestDMTPResidual(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sandwich_norm"):
                 export_checkpoint(source, output)
             self.assertFalse(output.exists())
+
+    def test_configurable_swa_context_window(self):
+        recipe = "config/dmtp/dmtp_qwen3_8_27b_4k.py"
+        default = parse_opts_to_config([], load_config(recipe))
+        swa = parse_opts_to_config(["model.context_window=1024"], load_config(recipe))
+        self.assertIsNone(default.model.context_window)
+        self.assertEqual(swa.model.context_window, 1024)
+        self.assertEqual(swa.exp_name, default.exp_name + "_swa1024")
+        combo = parse_opts_to_config(
+            ["model.sandwich_norm=1", "model.slot_input_norm=1", "model.layout=hidden", "model.context_window=512"],
+            load_config(recipe),
+        )
+        self.assertEqual(combo.exp_name, default.exp_name + "_sandwich_slot_input_norm_hidden_swa512")
+        self.assertEqual(combo.model.block_size, 7)
+
+        base, opts = tiny_config()
+        for bad in (0, -4, True, "512", 7):
+            cur = opts.copy()
+            cur.context_window = bad
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                build_dmtp_config(base, cur)
+        warm = opts.copy()
+        warm.update(draft_init_path="/unused", context_window=512)
+        with self.assertRaisesRegex(ValueError, "2048"):
+            build_dmtp_config(base, warm)
+
+        # Verify query-relative SWA matches vLLM/FlashAttention (q_pos - kv_pos < W)
+        # and ignores context strictly before anchor - W + 1 for both layouts.
+        ids = torch.arange(20)[None]
+        anchor, keep = torch.tensor([[12]]), torch.tensor([[True]])
+        mask = torch.ones_like(ids)
+        mtp = torch.randn(1, 20, base.hidden_size)
+        for layout, block_size, window in (("original", 8, 9), ("hidden", 7, 8)):
+            with self.subTest(layout=layout):
+                torch.manual_seed(53)
+                cur = opts.copy()
+                cur.update(layout=layout, block_size=block_size, context_window=window)
+                dcfg = build_dmtp_config(base, cur)
+                self.assertFalse(dcfg.is_causal)
+                self.assertTrue(dcfg.use_sliding_window)
+                self.assertEqual(dcfg.sliding_window, window)
+                self.assertEqual(dcfg.layer_types, ["sliding_attention"] * dcfg.num_hidden_layers)
+                self.assertEqual(dcfg.max_window_layers, dcfg.num_hidden_layers)
+                model = QwenDMTPResidualModel(dcfg)
+                model.set_embedding_head_trainable(False)
+                self.assertEqual(model.config.context_window, window)
+                self.assertTrue(model.layers[0].self_attn.use_fp32_rotary)
+
+                # Verify exact query-relative per-slot mask bounds.
+                attn_mask = create_dspark_attention_mask(
+                    anchor_positions=anchor, block_keep_mask=keep, seq_len=20,
+                    block_size=block_size, context_window=window, window_mode="query",
+                    device=ids.device,
+                )
+                for s in range(block_size):
+                    visible = [k for k in range(20 + block_size) if attn_mask.mask_mod(0, 0, s, k)]
+                    expected_ctx = list(range(12 + s - window + 1, 12))
+                    expected_blk = list(range(20, 20 + block_size))
+                    self.assertEqual(visible, expected_ctx + expected_blk)
+
+                # Slot 0 has the widest left reach: [12 - window + 1, 12).
+                # Positions < 12 - window + 1 are completely invisible to every slot.
+                cutoff = 12 - window + 1
+                teacher = torch.randn(1, 20, base.hidden_size, requires_grad=True)
+                perturbed = teacher.detach().clone()
+                perturbed[:, :cutoff] += 100.0
+                with patch("deepspec.modeling.dmtp_residual.modeling.sample_anchor_positions",
+                           return_value=(anchor, keep)), torch.compiler.set_stance("force_eager"):
+                    loss = compute_loss(model(ids, teacher, mask, teacher.detach(), mtp), model.config)
+                    loss.backward()
+                    loss_perturbed = compute_loss(
+                        model(ids, perturbed, mask, teacher.detach(), mtp), model.config
+                    )
+                torch.testing.assert_close(loss.detach(), loss_perturbed.detach(), rtol=0, atol=0)
+                torch.testing.assert_close(teacher.grad[:, :cutoff], torch.zeros_like(teacher.grad[:, :cutoff]))
+                self.assertGreater(teacher.grad[:, cutoff:12].abs().sum().item(), 0)
+
+        # Save, reload, and resume mismatch validation.
+        cur = opts.copy()
+        cur.update(layout="hidden", block_size=7, context_window=8)
+        model = QwenDMTPResidualModel(build_dmtp_config(base, cur))
+        with tempfile.TemporaryDirectory() as temp:
+            model.save_pretrained(temp)
+            self.assertEqual(build_dmtp_config(base, cur, resume_dir=temp).context_window, 8)
+            loaded = QwenDMTPResidualModel.from_pretrained(temp)
+            self.assertEqual(loaded.config.context_window, 8)
+            self.assertEqual(loaded.config.sliding_window, 8)
+            self.assertFalse(loaded.config.is_causal)
+            self.assertEqual(loaded.config.layer_types, ["sliding_attention"])
+            other = cur.copy()
+            other.context_window = 16
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                build_dmtp_config(base, other, resume_dir=temp)
+            no_swa = cur.copy()
+            no_swa.context_window = None
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                build_dmtp_config(base, no_swa, resume_dir=temp)
+            Path(temp, "training_state.rank0.pt").touch()
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                load_resume_draft_model(
+                    resume_checkpoint_dir=temp,
+                    draft_model=QwenDMTPResidualModel(build_dmtp_config(base, other)),
+                    device="cpu", precision_dtype=torch.float32, global_rank=0,
+                )

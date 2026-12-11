@@ -21,6 +21,7 @@ model = dict(
     loss_chunk_anchors=64,
     conv_kernel_size=2,
     conv_group_size=16,
+    context_window=2048,
     layout="original",
     sandwich_norm=False,
     slot_input_norm=False,

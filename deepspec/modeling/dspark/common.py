@@ -83,15 +83,23 @@ def create_dspark_attention_mask(
     block_size: int,
     device: torch.device,
     context_window: int | None = None,
+    window_mode: str = "anchor",
 ):
+    if window_mode not in ("anchor", "query"):
+        raise ValueError(f"Invalid window_mode {window_mode!r}. Expected 'anchor' or 'query'.")
+
     def dspark_mask_mod(b, h, q_idx, kv_idx):
         del h
         q_block_id = q_idx // block_size
+        q_slot = q_idx % block_size
         anchor_pos = anchor_positions[b, q_block_id]
         is_context = kv_idx < seq_len
         mask_context = is_context & (kv_idx < anchor_pos)
         if context_window is not None:
-            mask_context = mask_context & (kv_idx >= anchor_pos - context_window)
+            if window_mode == "query":
+                mask_context = mask_context & ((anchor_pos + q_slot) - kv_idx < context_window)
+            else:
+                mask_context = mask_context & (kv_idx >= anchor_pos - context_window)
         is_draft = kv_idx >= seq_len
         kv_block_id = (kv_idx - seq_len) // block_size
         mask_draft = is_draft & (q_block_id == kv_block_id)
