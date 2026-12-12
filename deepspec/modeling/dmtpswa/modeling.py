@@ -1,4 +1,4 @@
-"""Native MTP-first 7-slot hidden DMTP with shared context KV, SWA, sandwich/input norm and sink bias."""
+"""Native MTP-first 7-slot hidden DMTP with per-layer SWA, sandwich/input norm, and sink bias."""
 
 import torch
 from torch import nn
@@ -7,7 +7,7 @@ from deepspec.modeling.dmtp_residual.modeling import QwenDMTPResidualModel
 from deepspec.modeling.dspark.common import create_dspark_attention_mask, create_position_ids, sample_anchor_positions
 
 
-class QwenDMTPShareModel(QwenDMTPResidualModel):
+class QwenDMTPSWAModel(QwenDMTPResidualModel):
     first_prediction_slot = 1
 
     def __init__(self, config):
@@ -15,12 +15,11 @@ class QwenDMTPShareModel(QwenDMTPResidualModel):
         config.layout = "hidden"
         config.slot_input_norm = True
         config.sandwich_norm = True
-        config.shared_context_kv = True
         config.add_swa_attention_sink_bias = True
         if getattr(config, "context_window", None) is None or config.context_window < config.block_size:
-            raise ValueError("QwenDMTPShareModel requires context_window >= block_size")
+            raise ValueError("QwenDMTPSWAModel requires context_window >= block_size")
         if len(set(config.layer_types)) != 1 or config.layer_types[0] != "sliding_attention":
-            raise ValueError("QwenDMTPShareModel requires uniform sliding_attention layers")
+            raise ValueError("QwenDMTPSWAModel requires uniform sliding_attention layers")
         super().__init__(config)
         for layer in self.layers:
             nn.init.zeros_(layer.self_attn.attention_sink_bias)
@@ -33,7 +32,6 @@ class QwenDMTPShareModel(QwenDMTPResidualModel):
             "sliding_window",
             "slot_input_norm",
             "sandwich_norm",
-            "shared_context_kv",
             "add_swa_attention_sink_bias",
             "head_dim",
             "num_attention_heads",
@@ -42,7 +40,7 @@ class QwenDMTPShareModel(QwenDMTPResidualModel):
             "rope_parameters",
         ):
             if getattr(self.config, key, None) != getattr(requested, key, None):
-                raise ValueError(f"DMTPShare checkpoint differs in {key}")
+                raise ValueError(f"DMTPSWA checkpoint differs in {key}")
         super(QwenDMTPResidualModel, self).apply_resume_config(requested)
 
     def forward(self, input_ids, target_hidden_states, loss_mask, target_last_hidden_states,

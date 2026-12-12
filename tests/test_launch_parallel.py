@@ -136,20 +136,20 @@ class TestLaunchParallel(unittest.TestCase):
         dflash = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden"})
         self.assertEqual(dflash._origin_opts, [])
 
-        share_recipe = "config/dmtpshare/dmtpshare_qwen3_8_27b_4k.py"
-        share_base = self.launch("launch_parallel.sh", {"CONFIG_PATH": share_recipe})
-        self.assertEqual((share_base.model.block_size, share_base.model.context_window), (7, 2048))
-        share_128 = self.launch(
+        swa_recipe = "config/dmtpswa/dmtpswa_qwen3_8_27b_4k.py"
+        base_cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": swa_recipe})
+        self.assertEqual((base_cfg.model.block_size, base_cfg.model.context_window), (7, 2048))
+        swa_128 = self.launch(
             "launch_parallel.sh",
             {
-                "CONFIG_PATH": share_recipe,
+                "CONFIG_PATH": swa_recipe,
                 "DEEPSPEC_OPT__MODEL__CONTEXT_WINDOW": "128",
                 "DMTP_LAYOUT": "original",
             },
         )
-        self.assertEqual(share_128.model.context_window, 128)
-        self.assertTrue(share_128.exp_name.endswith("_swa128"))
-        self.assertEqual(share_128._origin_opts, ["model.context_window=128"])
+        self.assertEqual(swa_128.model.context_window, 128)
+        self.assertTrue(swa_128.exp_name.endswith("_swa128"))
+        self.assertEqual(swa_128._origin_opts, ["model.context_window=128"])
 
     def test_override_order_and_existing_key_validation(self):
         env = {"config_path": "unused.py", "DFLASH2_TOP_K": "8", "DEEPSPEC_OPT__MODEL__TOP_K": "12",

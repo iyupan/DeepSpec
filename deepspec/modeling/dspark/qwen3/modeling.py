@@ -90,29 +90,6 @@ class Qwen3DSparkAttention(nn.Module):
             else None
         )
 
-    def project_context_kv(
-        self,
-        target_hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        bsz, ctx_len = target_hidden_states.shape[:-1]
-        k_ctx = self.k_proj(target_hidden_states).view(
-            bsz, ctx_len, self.num_key_value_heads, self.head_dim
-        )
-        k_ctx = self.k_norm(k_ctx).transpose(1, 2)
-        v_ctx = (
-            self.v_proj(target_hidden_states)
-            .view(bsz, ctx_len, self.num_key_value_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        cos, sin = position_embeddings
-        cos_ctx = cos[..., :ctx_len, :].unsqueeze(1)
-        sin_ctx = sin[..., :ctx_len, :].unsqueeze(1)
-        k_ctx = (k_ctx * cos_ctx) + (rotate_half(k_ctx) * sin_ctx)
-        if getattr(self, "use_fp32_rotary", False):
-            k_ctx = k_ctx.to(v_ctx.dtype)
-        return k_ctx, v_ctx
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -121,50 +98,30 @@ class Qwen3DSparkAttention(nn.Module):
         attention_mask: Optional[torch.Tensor],
         past_key_values: Optional[Cache] = None,
         cache_position: Optional[torch.LongTensor] = None,
-        context_kv: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         bsz, q_len = hidden_states.shape[:-1]
+        ctx_len = target_hidden_states.shape[1]
         q = self.q_proj(hidden_states).view(
             bsz, q_len, self.num_attention_heads, self.head_dim
         )
         q = self.q_norm(q).transpose(1, 2)
+        k_ctx = self.k_proj(target_hidden_states)
+        k_noise = self.k_proj(hidden_states)
+        v_ctx = self.v_proj(target_hidden_states)
+        v_noise = self.v_proj(hidden_states)
+        k = torch.cat([k_ctx, k_noise], dim=1).view(
+            bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
+        )
+        v = torch.cat([v_ctx, v_noise], dim=1).view(
+            bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
+        )
+        k = self.k_norm(k).transpose(1, 2)
+        v = v.transpose(1, 2)
         cos, sin = position_embeddings
-        if context_kv is not None:
-            k_ctx, v_ctx = context_kv
-            k_noise = self.k_proj(hidden_states).view(
-                bsz, q_len, self.num_key_value_heads, self.head_dim
-            )
-            k_noise = self.k_norm(k_noise).transpose(1, 2)
-            v_noise = (
-                self.v_proj(hidden_states)
-                .view(bsz, q_len, self.num_key_value_heads, self.head_dim)
-                .transpose(1, 2)
-            )
-            q, k_noise = apply_rotary_pos_emb(
-                q, k_noise, cos[..., -q_len:, :], sin[..., -q_len:, :]
-            )
-            if getattr(self, "use_fp32_rotary", False):
-                q, k_noise = q.to(v_noise.dtype), k_noise.to(v_noise.dtype)
-            k = torch.cat([k_ctx, k_noise], dim=-2)
-            v = torch.cat([v_ctx, v_noise], dim=-2)
-        else:
-            ctx_len = target_hidden_states.shape[1]
-            k_ctx = self.k_proj(target_hidden_states)
-            k_noise = self.k_proj(hidden_states)
-            v_ctx = self.v_proj(target_hidden_states)
-            v_noise = self.v_proj(hidden_states)
-            k = torch.cat([k_ctx, k_noise], dim=1).view(
-                bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
-            )
-            v = torch.cat([v_ctx, v_noise], dim=1).view(
-                bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
-            )
-            k = self.k_norm(k).transpose(1, 2)
-            v = v.transpose(1, 2)
-            q, k = apply_rotary_pos_emb(q, k, cos, sin)
-            if getattr(self, "use_fp32_rotary", False):
-                q, k = q.to(v.dtype), k.to(v.dtype)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if getattr(self, "use_fp32_rotary", False):
+            q, k = q.to(v.dtype), k.to(v.dtype)
         if past_key_values is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
@@ -454,16 +411,6 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
     ) -> torch.Tensor:
         hidden_states = noise_embedding
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        context_kv = None
-        if (
-            getattr(self.config, "shared_context_kv", False)
-            and target_hidden_states is not None
-            and past_key_values is None
-            and len(self.layers) > 0
-        ):
-            context_kv = self.layers[0].self_attn.project_context_kv(
-                target_hidden_states, position_embeddings
-            )
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states=hidden_states,
@@ -473,7 +420,6 @@ class Qwen3DSparkModel(Qwen3PreTrainedModel):
                 past_key_value=past_key_values,
                 use_cache=use_cache,
                 position_embeddings=position_embeddings,
-                context_kv=context_kv,
                 **kwargs,
             )
         return self.norm(hidden_states)

@@ -1,7 +1,7 @@
 from .config import build_draft_config
-from .modeling import QwenDMTPShareModel
+from .modeling import QwenDMTPSWAModel
 
 __all__ = [
-    "QwenDMTPShareModel",
+    "QwenDMTPSWAModel",
     "build_draft_config",
 ]

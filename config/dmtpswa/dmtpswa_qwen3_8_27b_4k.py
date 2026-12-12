@@ -1,13 +1,13 @@
-"""Qwen3.8-27B DMTPShare: 7-slot hidden MTP-first draft with shared context KV, SWA, norms, and sink bias."""
+"""Qwen3.8-27B DMTPSWA: 7-slot hidden MTP-first draft with per-layer SWA, norms, and sink bias."""
 
 import os
 
-from deepspec.trainer.dmtpshare_trainer import QwenDMTPShareTrainer
+from deepspec.trainer.dmtpswa_trainer import QwenDMTPSWATrainer
 from deepspec.utils.constant import BASE_CKPT_DIR, BASE_TB_DIR, PERFECTBLEND_4K_TRAIN_JSONL, QWEN_3_8_27B
 
 
 project_name = "deepspec"
-exp_name = "dmtpshare_qwen3_8_27b_online_4k"
+exp_name = "dmtpswa_qwen3_8_27b_online_4k"
 seed = 42
 
 model = dict(
@@ -36,7 +36,7 @@ model = dict(
 )
 
 train = dict(
-    trainer_cls=QwenDMTPShareTrainer,
+    trainer_cls=QwenDMTPSWATrainer,
     lr=6.0e-4,
     warmup_ratio=0.04,
     weight_decay=0.0,
