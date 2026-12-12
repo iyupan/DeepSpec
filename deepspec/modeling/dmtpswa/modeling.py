@@ -9,6 +9,7 @@ from deepspec.modeling.dspark.common import create_dspark_attention_mask, create
 
 class QwenDMTPSWAModel(QwenDMTPResidualModel):
     first_prediction_slot = 1
+    window_mode = "query"
 
     def __init__(self, config):
         config.known_prefix_tokens = 2
@@ -61,7 +62,7 @@ class QwenDMTPSWAModel(QwenDMTPResidualModel):
         mask = create_dspark_attention_mask(
             anchor_positions=anchors, block_keep_mask=keep, seq_len=length,
             block_size=self.block_size, context_window=self.config.context_window,
-            window_mode="query", device=input_ids.device,
+            window_mode=self.window_mode, device=input_ids.device,
         )
         position_ids = torch.cat((pos.expand(batch, -1), create_position_ids(anchors, self.block_size)), 1)
         projected = self.fc(target_hidden_states)

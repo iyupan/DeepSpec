@@ -24,6 +24,11 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
     config.layer_types = ["sliding_attention"] * config.num_hidden_layers
     config.max_window_layers = config.num_hidden_layers
 
+    validate_resume(config, resume_dir)
+    return config
+
+
+def validate_resume(config, resume_dir, extra_fields=()):
     saved = Qwen3Config.from_pretrained(resume_dir) if resume_dir else None
     if saved is not None:
         if saved.architectures != config.architectures:
@@ -36,10 +41,10 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
             "sandwich_norm",
             "add_swa_attention_sink_bias",
             "num_hidden_layers",
+            *extra_fields,
         ):
             if getattr(saved, key, None) != getattr(config, key):
                 raise ValueError(
-                    f"DMTPSWA {key} differs from the checkpoint. "
+                    f"{config.architectures[0]} {key} differs from the checkpoint. "
                     "Use a new EXP_NAME for this architecture or restore the checkpoint's setting."
                 )
-    return config

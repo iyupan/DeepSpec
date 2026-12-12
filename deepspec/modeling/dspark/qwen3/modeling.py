@@ -41,7 +41,56 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return q_embed, k_embed
 
 
-class Qwen3DSparkAttention(nn.Module):
+class DraftAttention(nn.Module):
+    def _attend(self, q, k, v, attention_mask, **kwargs):
+        bsz, _, q_len, _ = q.shape
+        attn_fn: Callable = eager_attention_forward
+        if self.config._attn_implementation != "eager":
+            attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+        attn_is_causal = bool(kwargs.get("is_causal", False))
+        # The SDPA path may consult module.is_causal when dispatching kernels,
+        # so keep the per-call value mirrored on the module before invoking it.
+        self.is_causal = attn_is_causal
+        kwargs["is_causal"] = attn_is_causal
+        if (
+            self.attention_sink_bias is not None
+            and q.device.type == "cpu"
+            and self.config._attn_implementation == "flex_attention"
+        ):
+            kv_len = k.shape[-2]
+            b_idx = torch.arange(bsz, device=q.device)[:, None, None, None]
+            h_idx = torch.zeros((1, 1, 1, 1), dtype=torch.long, device=q.device)
+            q_idx = torch.arange(q_len, device=q.device)[None, None, :, None]
+            kv_idx = torch.arange(kv_len, device=q.device)[None, None, None, :]
+            allowed = attention_mask.mask_mod(b_idx, h_idx, q_idx, kv_idx)
+            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scaling
+            scores = scores.masked_fill(~allowed, float("-inf"))
+            sinks = (
+                self.attention_sink_bias.float()
+                .view(1, self.num_attention_heads, 1, 1)
+                .expand(bsz, self.num_attention_heads, q_len, 1)
+            )
+            probs = torch.softmax(torch.cat((scores, sinks), dim=-1), dim=-1)[..., :-1]
+            attn_output = torch.matmul(probs.to(v.dtype), v).transpose(1, 2).contiguous()
+            attn_weights = None
+        else:
+            if self.attention_sink_bias is not None:
+                kwargs["s_aux"] = self.attention_sink_bias.to(v.dtype)
+            attn_output, attn_weights = attn_fn(
+                self,
+                q,
+                k,
+                v,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
+        return attn_output, attn_weights
+
+
+class Qwen3DSparkAttention(DraftAttention):
     def __init__(self, config, layer_idx: int):
         super().__init__()
         self.config = config
@@ -134,49 +183,7 @@ class Qwen3DSparkAttention(nn.Module):
             v = v.repeat_interleave(self.num_key_value_groups, dim=1)
             k = k.reshape(bsz, self.num_attention_heads, kv_seq_len, self.head_dim)
             v = v.reshape(bsz, self.num_attention_heads, kv_seq_len, self.head_dim)
-        attn_fn: Callable = eager_attention_forward
-        if self.config._attn_implementation != "eager":
-            attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
-        attn_is_causal = bool(kwargs.get("is_causal", False))
-        # The SDPA path may consult module.is_causal when dispatching kernels,
-        # so keep the per-call value mirrored on the module before invoking it.
-        self.is_causal = attn_is_causal
-        kwargs["is_causal"] = attn_is_causal
-        if (
-            self.attention_sink_bias is not None
-            and q.device.type == "cpu"
-            and self.config._attn_implementation == "flex_attention"
-        ):
-            kv_len = k.shape[-2]
-            b_idx = torch.arange(bsz, device=q.device)[:, None, None, None]
-            h_idx = torch.zeros((1, 1, 1, 1), dtype=torch.long, device=q.device)
-            q_idx = torch.arange(q_len, device=q.device)[None, None, :, None]
-            kv_idx = torch.arange(kv_len, device=q.device)[None, None, None, :]
-            allowed = attention_mask.mask_mod(b_idx, h_idx, q_idx, kv_idx)
-            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scaling
-            scores = scores.masked_fill(~allowed, float("-inf"))
-            sinks = (
-                self.attention_sink_bias.float()
-                .view(1, self.num_attention_heads, 1, 1)
-                .expand(bsz, self.num_attention_heads, q_len, 1)
-            )
-            probs = torch.softmax(torch.cat((scores, sinks), dim=-1), dim=-1)[..., :-1]
-            attn_output = torch.matmul(probs.to(v.dtype), v).transpose(1, 2).contiguous()
-            attn_weights = None
-        else:
-            if self.attention_sink_bias is not None:
-                kwargs["s_aux"] = self.attention_sink_bias.to(v.dtype)
-            attn_output, attn_weights = attn_fn(
-                self,
-                q,
-                k,
-                v,
-                attention_mask,
-                dropout=0.0 if not self.training else self.attention_dropout,
-                scaling=self.scaling,
-                sliding_window=self.sliding_window,
-                **kwargs,
-            )
+        attn_output, attn_weights = self._attend(q, k, v, attention_mask, **kwargs)
         attn_output = attn_output.reshape(
             bsz, q_len, self.num_attention_heads * self.head_dim
         )
@@ -184,10 +191,12 @@ class Qwen3DSparkAttention(nn.Module):
 
 
 class Qwen3DSparkDecoderLayer(GradientCheckpointingLayer):
+    attention_cls = Qwen3DSparkAttention
+
     def __init__(self, config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.self_attn = Qwen3DSparkAttention(config=config, layer_idx=layer_idx)
+        self.self_attn = self.attention_cls(config=config, layer_idx=layer_idx)
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3RMSNorm(
