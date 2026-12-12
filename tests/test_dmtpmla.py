@@ -21,13 +21,25 @@ def tiny_config():
     opts = load_config(RECIPE).model
     opts.update(target_layer_ids=[0], num_draft_layers=2, mask_token_id=30, selector_rank=4,
                 top_k=3, conv_group_size=4, num_anchors=2, loss_chunk_anchors=1, context_window=8,
-                q_lora_rank=12, kv_lora_rank=8, qk_nope_head_dim=8, qk_rope_head_dim=4, v_head_dim=6)
+                num_attention_heads=2, q_lora_rank=12, kv_lora_rank=8, qk_nope_head_dim=8,
+                qk_rope_head_dim=4, v_head_dim=6)
     base = Qwen3Config(vocab_size=32, hidden_size=32, intermediate_size=48, head_dim=16,
                        num_attention_heads=2, num_key_value_heads=1, num_hidden_layers=2)
     return base, opts
 
 
 class TestDMTPMLA(unittest.TestCase):
+    def test_recipe_draft_heads_and_query_rank(self):
+        base, opts = tiny_config()
+        recipe = load_config(RECIPE).model
+        opts.update(num_attention_heads=recipe.num_attention_heads, q_lora_rank=recipe.q_lora_rank)
+        model = QwenDMTPMLAModel(build_draft_config(base, opts))
+        attn = model.layers[0].self_attn
+        self.assertEqual(attn.q_down.out_features, 768)
+        self.assertEqual(attn.num_attention_heads, 32)
+        self.assertEqual(attn.q_up.weight.shape, (32 * model.config.head_dim, 768))
+        self.assertEqual(base.num_attention_heads, 2)
+
     def test_recipe_and_resume(self):
         cfg = parse_opts_to_config(["model.context_window=128"], load_config(RECIPE))
         self.assertTrue(cfg.exp_name.endswith("_swa128"))
