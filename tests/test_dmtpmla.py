@@ -134,20 +134,37 @@ class TestDMTPMLA(unittest.TestCase):
         base, opts = tiny_config()
         opts.update(qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128, kv_lora_rank=512)
         cpu = QwenDMTPMLAModel(build_draft_config(base, opts))
-        gpu = copy.deepcopy(cpu).cuda()
-        slots = torch.randn(1, 112, 32)
-        ctx = torch.randn(1, 64, 32)
-        anchors = torch.arange(10, 58, 3)[None]
-        positions = torch.cat((torch.arange(64)[None], (anchors[..., None] + torch.arange(7)).flatten(1)), 1)
+        gpu = copy.deepcopy(cpu).to(device="cuda", dtype=torch.bfloat16)
 
-        def run(model, device):
-            mask = create_dspark_attention_mask(
-                anchor_positions=anchors.to(device), block_keep_mask=(anchors < 50).to(device),
-                seq_len=64, block_size=7, device=device, context_window=8,
-            )
-            out = model._run_layers(position_ids=positions.to(device), attention_mask=mask,
-                                    target_hidden_states=ctx.to(device), noise_embedding=slots.to(device))
-            out[..., 0].sum().backward()
-            return out.detach().cpu(), model.context_kv.down.weight.grad.cpu()
+        for seq_len, num_anchors in ((64, 16), (96, 8)):
+            cpu.zero_grad(set_to_none=True)
+            gpu.zero_grad(set_to_none=True)
+            slots = torch.randn(1, num_anchors * 7, 32)
+            ctx = torch.randn(1, seq_len, 32)
+            anchors = torch.linspace(10, seq_len - 10, num_anchors).long()[None]
+            keep = anchors < (seq_len - 14)
+            positions = torch.cat((torch.arange(seq_len)[None], (anchors[..., None] + torch.arange(7)).flatten(1)), 1)
 
-        torch.testing.assert_close(run(gpu, "cuda"), run(cpu, "cpu"), atol=1e-4, rtol=1e-4)
+            def run(model, device, dtype):
+                mask = create_dspark_attention_mask(
+                    anchor_positions=anchors.to(device), block_keep_mask=keep.to(device),
+                    seq_len=seq_len, block_size=7, device=device, context_window=8, window_mode="anchor",
+                )
+                out = model._run_layers(
+                    position_ids=positions.to(device), attention_mask=mask,
+                    target_hidden_states=ctx.to(device=device, dtype=dtype),
+                    noise_embedding=slots.to(device=device, dtype=dtype),
+                )
+                out[..., 0].sum().backward()
+                return (
+                    out.detach().float().cpu(),
+                    model.context_kv.down.weight.grad.float().cpu(),
+                    model.layers[0].self_attn.kv_up.weight.grad.float().cpu(),
+                    model.layers[0].self_attn.attention_sink_bias.grad.float().cpu(),
+                    model.layers[0].attention_conv.base_kernel.grad.float().cpu(),
+                )
+
+            r_gpu = run(gpu, torch.device("cuda"), torch.bfloat16)
+            r_cpu = run(cpu, torch.device("cpu"), torch.float32)
+            for actual, expected in zip(r_gpu, r_cpu):
+                torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
