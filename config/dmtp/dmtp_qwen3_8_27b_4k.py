@@ -20,8 +20,6 @@ model = dict(
     loss_chunk_anchors=64,
     conv_kernel_size=2,
     conv_group_size=16,
-    context_window=None,
-    shared_context_kv=False,
     layout="original",
     sandwich_norm=False,
     slot_input_norm=False,
@@ -83,11 +81,6 @@ def finalize_cfg(cfg, default_exp_name=exp_name):
             experiment += "_slot_input_norm"
         if layout != "original":
             experiment += f"_{layout}"
-        context_window = cfg["model"].get("context_window")
-        if context_window is not None:
-            experiment += f"_swa{context_window}"
-        if cfg["model"].get("shared_context_kv", False):
-            experiment += "_shared_kv"
         cfg["exp_name"] = experiment
     logging_cfg["checkpoint_dir"] = os.path.join(BASE_CKPT_DIR, project, experiment)
     logging_cfg["tensorboard_dir"] = os.path.join(BASE_TB_DIR, project, experiment)

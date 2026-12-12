@@ -92,7 +92,7 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
                     "num_attention_heads", "num_key_value_heads", "intermediate_size", "rope_parameters"):
             if getattr(self.config, key) != getattr(requested, key):
                 raise ValueError(f"DMTP checkpoint differs in {key}")
-        for key in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
+        for key in ("sandwich_norm", "slot_input_norm"):
             if getattr(self.config, key, False) != getattr(requested, key, False):
                 raise ValueError(f"DMTP checkpoint differs in {key}")
         super().apply_resume_config(requested)
@@ -162,11 +162,9 @@ class QwenDMTPResidualModel(Qwen3DFlash2Model):
         t1_pos = (anchors + 1).clamp_max(length - 1)
         self._record_native_step(hidden, target_last_hidden_states[rows, anchors],
                                  input_ids[rows, t1_pos], keep)
-        window_mode = "query" if self.config.layer_types[0] == "sliding_attention" else "anchor"
         mask = create_dspark_attention_mask(
             anchor_positions=anchors, block_keep_mask=keep, seq_len=length,
-            block_size=self.block_size, context_window=self.config.context_window,
-            window_mode=window_mode, device=input_ids.device,
+            block_size=self.block_size, context_window=self.config.context_window, device=input_ids.device,
         )
         position_ids = torch.cat((pos.expand(batch, -1), create_position_ids(anchors, self.block_size)), 1)
         if self.config.layout == "hidden":

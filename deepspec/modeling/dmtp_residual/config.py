@@ -12,16 +12,13 @@ def resolve_layout(config):
 
 def build_draft_config(target_config, model_args, *, resume_dir=None):
     config = build_dflash2_config(target_config, model_args)
-    context_window = model_args.get("context_window", None)
-    if context_window is not None and (type(context_window) is not int or context_window < 1):
-        raise ValueError("model.context_window must be a positive integer or null")
-    config.context_window = context_window
+    config.context_window = None
     config.known_prefix_tokens = 2
     config.mtp_prefix_rank = 256
     config.architectures = ["QwenDMTPResidualModel"]
     config.layout = model_args.get("layout", "original")
     resolve_layout(config)
-    for name in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
+    for name in ("sandwich_norm", "slot_input_norm"):
         enabled = model_args.get(name, False)
         if not isinstance(enabled, (bool, int)) or enabled not in (0, 1):
             raise ValueError(f"model.{name} must be true, false, 1 or 0")
@@ -32,42 +29,22 @@ def build_draft_config(target_config, model_args, *, resume_dir=None):
     if saved is not None and resolve_layout(saved) != config.layout:
         raise ValueError("DMTP layout differs from the checkpoint. "
                          "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
-    for name in ("sandwich_norm", "slot_input_norm", "shared_context_kv"):
+    for name in ("sandwich_norm", "slot_input_norm"):
         if saved is not None and bool(getattr(saved, name, False)) != getattr(config, name):
             raise ValueError(f"DMTP {name} differs from the checkpoint. "
                              "Use a new EXP_NAME for this architecture or restore the checkpoint's setting.")
     warm_start = model_args.get("draft_init_path")
     if warm_start and config.layout != "original":
         raise ValueError("DMTP hidden layout does not support warm-starting from an 8-slot DFlash2 checkpoint")
-    if warm_start and config.shared_context_kv:
-        raise ValueError("DMTP shared_context_kv does not support warm-starting from a DFlash2 checkpoint")
-    if warm_start and config.context_window not in (None, 2048):
-        raise ValueError("The IncoAI warm-start recipe requires context_window=2048")
-    if saved is not None:
-        saved_window = getattr(saved, "context_window", None)
-        if warm_start and saved_window is None:
-            raise ValueError("Checkpoint and recipe use different DMTP draft architectures. "
-                             "Select the matching recipe or use a new EXP_NAME.")
-        if not warm_start and saved_window != config.context_window:
-            raise ValueError("Checkpoint and recipe use different DMTP draft architectures "
-                             "(context_window differs). Select the matching recipe or use a new EXP_NAME.")
+    if saved is not None and bool(warm_start) != (saved.context_window is not None):
+        raise ValueError("Checkpoint and recipe use different DMTP draft architectures. "
+                         "Select the matching recipe or use a new EXP_NAME.")
     # Checkpoints predating this field used two linear projections.
     if saved is not None:
         config.mtp_prefix_activation = getattr(saved, "mtp_prefix_activation", "none")
     else:
         config.mtp_prefix_activation = "none" if warm_start else "silu"
     if not warm_start:
-        if config.context_window is not None:
-            if config.context_window < config.block_size:
-                raise ValueError(
-                    f"model.context_window ({config.context_window}) must be at least block_size ({config.block_size})"
-                )
-            # Match vLLM / IncoAI DFlash2 sliding-window attention metadata.
-            config.is_causal = False
-            config.use_sliding_window = True
-            config.sliding_window = config.context_window
-            config.layer_types = ["sliding_attention"] * config.num_hidden_layers
-            config.max_window_layers = config.num_hidden_layers
         return config
 
     # Native Qwen uses a different head dimension and KV geometry. The published

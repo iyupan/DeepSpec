@@ -64,8 +64,6 @@ def export_checkpoint(source, destination):
         raise ValueError("The SGLang DMTP 27B runtime does not support sandwich_norm")
     if getattr(config, "slot_input_norm", False):
         raise ValueError("The SGLang DMTP 27B runtime does not support slot_input_norm")
-    if getattr(config, "shared_context_kv", False):
-        raise ValueError("The SGLang DMTP 27B runtime does not support shared_context_kv")
     with torch.device("meta"):
         model = QwenDMTPResidualModel(config)
     expected = {name: param.shape for name, param in model.named_parameters() if name not in SHARED}
