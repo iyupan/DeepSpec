@@ -95,46 +95,68 @@ if [[ "${ENABLE_FLA_OPS:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
     fla_site="${FLA_SITE_DIR:-/tmp/deepspec_fla_site}"
     export PYTHONPATH="${fla_site}${PYTHONPATH:+:$PYTHONPATH}"
     if ! .venv/bin/python -c "import fla, causal_conv1d" >/dev/null 2>&1; then
-        echo "[launch_parallel] Installing flash-linear-attention + causal-conv1d into ${fla_site}..." >&2
         mkdir -p "${fla_site}"
-        if [[ -z "${CUDA_HOME:-}" ]]; then
-            for candidate in /usr/local/cuda-12.8 /usr/local/cuda; do
-                if [[ -x "${candidate}/bin/nvcc" ]]; then
-                    export CUDA_HOME="${candidate}"
-                    export PATH="${candidate}/bin:${PATH}"
-                    break
-                fi
-            done
-        fi
-        export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.9;9.0}"
-        export MAX_JOBS="${MAX_JOBS:-32}"
         uv_bin="$(command -v uv || true)"
         if [[ -z "${uv_bin}" && -x "${HOME:-/root}/.local/bin/uv" ]]; then
             uv_bin="${HOME:-/root}/.local/bin/uv"
         fi
-        if [[ -n "${uv_bin}" ]]; then
-            if [[ -n "${FLA_WHEEL_DIR:-}" && -d "${FLA_WHEEL_DIR}" ]]; then
-                "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" \
-                    --no-index --find-links "${FLA_WHEEL_DIR}" --no-deps \
-                    einops ninja fla-core flash-linear-attention causal-conv1d >&2
+        fla_pip_install() {
+            if [[ -n "${uv_bin}" ]]; then
+                UV_LINK_MODE=copy "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" "$@" >&2
             else
-                "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" \
-                    --no-deps einops ninja fla-core flash-linear-attention >&2
-                PATH="${fla_site}/bin:${PATH}" \
-                    "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" \
-                    --no-build-isolation --no-deps causal-conv1d >&2
+                .venv/bin/python -m pip install --target "${fla_site}" "$@" >&2
             fi
-        else
+        }
+        if ! .venv/bin/python -c "import fla" >/dev/null 2>&1; then
+            echo "[launch_parallel] Installing flash-linear-attention into ${fla_site}..." >&2
             if [[ -n "${FLA_WHEEL_DIR:-}" && -d "${FLA_WHEEL_DIR}" ]]; then
-                .venv/bin/python -m pip install --target "${fla_site}" \
-                    --no-index --find-links "${FLA_WHEEL_DIR}" --no-deps \
-                    einops ninja fla-core flash-linear-attention causal-conv1d >&2
+                fla_pip_install --no-index --find-links "${FLA_WHEEL_DIR}" --no-deps \
+                    einops fla-core flash-linear-attention
             else
-                .venv/bin/python -m pip install --target "${fla_site}" \
-                    --no-deps einops ninja fla-core flash-linear-attention >&2
-                PATH="${fla_site}/bin:${PATH}" \
-                    .venv/bin/python -m pip install --target "${fla_site}" \
-                    --no-build-isolation --no-deps causal-conv1d >&2
+                fla_pip_install --no-deps einops fla-core flash-linear-attention
+            fi
+        fi
+        if ! .venv/bin/python -c "import causal_conv1d" >/dev/null 2>&1; then
+            echo "[launch_parallel] Installing causal-conv1d into ${fla_site}..." >&2
+            if [[ -n "${FLA_WHEEL_DIR:-}" && -d "${FLA_WHEEL_DIR}" ]]; then
+                fla_pip_install --no-index --find-links "${FLA_WHEEL_DIR}" --no-deps causal-conv1d || \
+                    echo "[launch_parallel] WARNING: causal-conv1d offline install failed; continuing with fla-only fast path." >&2
+            else
+                causal_conv1d_ver="${CAUSAL_CONV1D_VERSION:-1.7.0}"
+                wheel_url="${CAUSAL_CONV1D_WHEEL_URL:-}"
+                if [[ -z "${wheel_url}" ]]; then
+                    wheel_url="$(CAUSAL_CONV1D_VERSION="${causal_conv1d_ver}" .venv/bin/python -c '
+import os, sys, torch
+if torch.version.cuda:
+    ver = os.environ["CAUSAL_CONV1D_VERSION"]
+    cu = "cu" + torch.version.cuda.split(".")[0]
+    tv = ".".join(torch.__version__.split("+")[0].split(".")[:2])
+    abi = "TRUE" if torch._C._GLIBCXX_USE_CXX11_ABI else "FALSE"
+    py = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    print(f"https://github.com/Dao-AILab/causal-conv1d/releases/download/v{ver}/causal_conv1d-{ver}%2B{cu}torch{tv}cxx11abi{abi}-{py}-{py}-linux_x86_64.whl")
+' 2>/dev/null || true)"
+                fi
+                if [[ -n "${wheel_url}" ]] && fla_pip_install --no-deps "${wheel_url}"; then
+                    :
+                else
+                    echo "[launch_parallel] Prebuilt causal-conv1d wheel unavailable; attempting source build..." >&2
+                    (
+                        unset NVIDIA_PYTORCH_VERSION
+                        torch_cuda="$(.venv/bin/python -c 'import torch; print(torch.version.cuda or "")' 2>/dev/null || true)"
+                        if [[ -n "${torch_cuda}" && -x "/usr/local/cuda-${torch_cuda}/bin/nvcc" ]]; then
+                            export CUDA_HOME="/usr/local/cuda-${torch_cuda}"
+                            export PATH="${CUDA_HOME}/bin:${PATH}"
+                        elif [[ -z "${CUDA_HOME:-}" && -x /usr/local/cuda/bin/nvcc ]]; then
+                            export CUDA_HOME="/usr/local/cuda"
+                            export PATH="${CUDA_HOME}/bin:${PATH}"
+                        fi
+                        export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.9;9.0}"
+                        export MAX_JOBS="${MAX_JOBS:-32}"
+                        fla_pip_install --no-deps ninja
+                        PATH="${fla_site}/bin:${PATH}" \
+                            fla_pip_install --no-build-isolation --no-deps "causal-conv1d==${causal_conv1d_ver}"
+                    ) || echo "[launch_parallel] WARNING: causal-conv1d install failed; continuing with fla-only fast path." >&2
+                fi
             fi
         fi
     fi
