@@ -136,20 +136,77 @@ class TestLaunchParallel(unittest.TestCase):
         dflash = self.launch("launch_parallel.sh", {"CONFIG_PATH": RECIPE, "DMTP_LAYOUT": "hidden"})
         self.assertEqual(dflash._origin_opts, [])
 
-        swa_recipe = "config/dmtpswa/dmtpswa_qwen3_8_27b_4k.py"
-        base_cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": swa_recipe})
-        self.assertEqual((base_cfg.model.block_size, base_cfg.model.context_window), (7, 2048))
-        swa_128 = self.launch(
+        for recipe_path, expected_block in (
+            ("config/dmtpswa/dmtpswa_qwen3_8_27b_4k.py", 7),
+            ("config/dmtpcontext/dmtpcontext_qwen3_8_27b_4k.py", 6),
+        ):
+            base_cfg = self.launch("launch_parallel.sh", {"CONFIG_PATH": recipe_path})
+            self.assertEqual((base_cfg.model.block_size, base_cfg.model.context_window), (expected_block, 2048))
+            swa_128 = self.launch(
+                "launch_parallel.sh",
+                {
+                    "CONFIG_PATH": recipe_path,
+                    "DEEPSPEC_OPT__MODEL__CONTEXT_WINDOW": "128",
+                    "DMTP_LAYOUT": "original",
+                },
+            )
+            self.assertEqual(swa_128.model.context_window, 128)
+            self.assertTrue(swa_128.exp_name.endswith("_swa128"))
+            self.assertEqual(swa_128._origin_opts, ["model.context_window=128"])
+        ctx_alias = self.launch(
             "launch_parallel.sh",
             {
-                "CONFIG_PATH": swa_recipe,
-                "DEEPSPEC_OPT__MODEL__CONTEXT_WINDOW": "128",
-                "DMTP_LAYOUT": "original",
+                "CONFIG_PATH": "config/dmtpcontext/dmtpcontext_qwen3_8_27b_4k.py",
+                "DMTPCONTEXT_CONTEXT_SOURCE": "mtp_fused",
+                "DMTPCONTEXT_TOP_K": "8",
+                "DMTPSWA_TOP_K": "4",
             },
         )
-        self.assertEqual(swa_128.model.context_window, 128)
-        self.assertTrue(swa_128.exp_name.endswith("_swa128"))
-        self.assertEqual(swa_128._origin_opts, ["model.context_window=128"])
+        self.assertEqual((ctx_alias.model.context_source, ctx_alias.model.top_k), ("mtp_fused", 8))
+        self.assertTrue(ctx_alias.exp_name.endswith("_mtp_fused"))
+        self.assertEqual(set(ctx_alias._origin_opts), {"model.context_source=mtp_fused", "model.top_k=8"})
+        swa_ignores_ctx = self.launch(
+            "launch_parallel.sh",
+            {
+                "CONFIG_PATH": "config/dmtpswa/dmtpswa_qwen3_8_27b_4k.py",
+                "DMTPCONTEXT_CONTEXT_SOURCE": "mtp_fused",
+            },
+        )
+        self.assertEqual(swa_ignores_ctx._origin_opts, [])
+
+    def test_enable_fla_ops_sets_pythonpath_without_polluting_argv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts/train"
+            scripts.mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/train/launch_parallel.sh", scripts / "launch_parallel.sh")
+            python = root / ".venv/bin/python"
+            python.parent.mkdir(parents=True)
+            # Succeed on the import probe (`-c ...`) and print PYTHONPATH + argv on exec.
+            python.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$1\" == \"-c\" ]]; then exit 0; fi\n"
+                "printf 'PYTHONPATH=%s\\n' \"$PYTHONPATH\"\n"
+                "printf '%s\\n' \"$@\"\n"
+            )
+            python.chmod(0o755)
+            site_dir = str(root / "custom_fla_site")
+            run = subprocess.run(
+                [BASH, "scripts/train/launch_parallel.sh"],
+                cwd=root,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "CONFIG_PATH": "config/dmtpcontext/dmtpcontext_qwen3_8_27b_4k.py",
+                    "ENABLE_FLA_OPS": "1",
+                    "FLA_SITE_DIR": site_dir,
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            lines = run.stdout.splitlines()
+            self.assertEqual(lines[0], f"PYTHONPATH={site_dir}")
+            self.assertEqual(lines[1:4], ["train.py", "--config", "config/dmtpcontext/dmtpcontext_qwen3_8_27b_4k.py"])
 
     def test_override_order_and_existing_key_validation(self):
         env = {"config_path": "unused.py", "DFLASH2_TOP_K": "8", "DEEPSPEC_OPT__MODEL__TOP_K": "12",

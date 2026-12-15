@@ -88,5 +88,57 @@ while IFS= read -r opt; do
     fi
 done <<< "${TRAIN_OPTS:-}"
 
+# Optional fast kernels for Qwen3.5/3.8 GatedDeltaNet (flash-linear-attention + causal-conv1d).
+# Set ENABLE_FLA_OPS=1 to install into a node-local directory (never mutating shared .venv)
+# and prepend it to PYTHONPATH. Optional FLA_WHEEL_DIR installs offline from prebuilt wheels.
+if [[ "${ENABLE_FLA_OPS:-0}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
+    fla_site="${FLA_SITE_DIR:-/tmp/deepspec_fla_site}"
+    export PYTHONPATH="${fla_site}${PYTHONPATH:+:$PYTHONPATH}"
+    if ! .venv/bin/python -c "import fla, causal_conv1d" >/dev/null 2>&1; then
+        echo "[launch_parallel] Installing flash-linear-attention + causal-conv1d into ${fla_site}..." >&2
+        mkdir -p "${fla_site}"
+        if [[ -z "${CUDA_HOME:-}" ]]; then
+            for candidate in /usr/local/cuda-12.8 /usr/local/cuda; do
+                if [[ -x "${candidate}/bin/nvcc" ]]; then
+                    export CUDA_HOME="${candidate}"
+                    export PATH="${candidate}/bin:${PATH}"
+                    break
+                fi
+            done
+        fi
+        export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.9;9.0}"
+        export MAX_JOBS="${MAX_JOBS:-32}"
+        uv_bin="$(command -v uv || true)"
+        if [[ -z "${uv_bin}" && -x "${HOME:-/root}/.local/bin/uv" ]]; then
+            uv_bin="${HOME:-/root}/.local/bin/uv"
+        fi
+        if [[ -n "${uv_bin}" ]]; then
+            if [[ -n "${FLA_WHEEL_DIR:-}" && -d "${FLA_WHEEL_DIR}" ]]; then
+                "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" \
+                    --no-index --find-links "${FLA_WHEEL_DIR}" --no-deps \
+                    einops ninja fla-core flash-linear-attention causal-conv1d >&2
+            else
+                "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" \
+                    --no-deps einops ninja fla-core flash-linear-attention >&2
+                PATH="${fla_site}/bin:${PATH}" \
+                    "${uv_bin}" pip install --python .venv/bin/python --target "${fla_site}" \
+                    --no-build-isolation --no-deps causal-conv1d >&2
+            fi
+        else
+            if [[ -n "${FLA_WHEEL_DIR:-}" && -d "${FLA_WHEEL_DIR}" ]]; then
+                .venv/bin/python -m pip install --target "${fla_site}" \
+                    --no-index --find-links "${FLA_WHEEL_DIR}" --no-deps \
+                    einops ninja fla-core flash-linear-attention causal-conv1d >&2
+            else
+                .venv/bin/python -m pip install --target "${fla_site}" \
+                    --no-deps einops ninja fla-core flash-linear-attention >&2
+                PATH="${fla_site}/bin:${PATH}" \
+                    .venv/bin/python -m pip install --target "${fla_site}" \
+                    --no-build-isolation --no-deps causal-conv1d >&2
+            fi
+        fi
+    fi
+fi
+
 # Explicit command-line overrides take precedence over the job environment.
 exec .venv/bin/python train.py "${env_opts[@]}" "$@"

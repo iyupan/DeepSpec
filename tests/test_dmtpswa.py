@@ -172,6 +172,8 @@ class TestDMTPSWA(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_cuda_flex_attention_sink_matches_cpu_reference_with_padding(self):
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+        torch.set_float32_matmul_precision("highest")
         torch.manual_seed(209)
         base, opts = tiny_config(
             context_window=8,
